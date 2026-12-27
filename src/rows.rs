@@ -16,6 +16,9 @@ pub enum Q {
     Opt(&'static str, &'static str, &'static str),
     /// Моды: подходит любой из номеров
     Stat(Vec<String>),
+    /// Сумма нескольких модов: номера, число ступеней и доля одной ступени от искомой суммы. Взвешенную сумму трейд даёт только вошедшим
+    /// в аккаунт, поэтому просим «не меньше n из условий: каждый мод от u, 2u … nu»: сработает n ступеней - значит, вместе не меньше n·u.
+    Sum(Vec<String>, u8, f32),
     /// «Можно крафтить»: не порчен, не зеркальный, не освящён
     Modifiable,
     Info,
@@ -54,7 +57,33 @@ pub struct Row {
 #[derive(Debug, Clone)]
 pub struct Rows { pub list: Vec<Row>, pub base_on: bool, pub name_on: bool }
 
+/// Строка «всего урона стихиями к атакам»: своей у трейда нет, а строителю всё равно, огонь это или молния.
+pub const ELE: u16 = u16::MAX - 11;
+/// На сколько порядков такое условие сужает поиск среди колец, перчаток и колчанов (снимок 27.12.2026).
+const ELE_SEEN: [(f32, f32); 8] = [(8.0, 0.35), (15.0, 0.42), (20.0, 0.55), (30.0, 0.9), (40.0, 1.2), (50.0, 1.6), (60.0, 2.1), (80.0, 2.5)];
+/// Как разложить сумму на ступени, чтобы и сама вещь нашлась, и гарантированная сумма была поближе к настоящей. `v` - урон каждого мода.
+pub fn steps(v: &[f32]) -> (u8, f32) {
+    let all: f32 = v.iter().sum();
+    let mut best = (4u8, 0.0f32);
+    if all <= 0.0 { return (4, 0.2); }
+    // больше двенадцати условий (четыре ступени на три стихии) трейд без входа в аккаунт может и не принять
+    for n in 2..=4u8 {
+        let fits = |u: f32| v.iter().map(|p| ((p / u + 1e-3).floor() as u32).min(n as u32)).sum::<u32>() >= n as u32;
+        let u = v.iter().flat_map(|p| (1..=n).map(move |k| p / k as f32)).filter(|u| *u > 0.0 && fits(*u)).fold(0.0, f32::max) / all;
+        // при почти равной точности мельче ступени лучше: находится больше похожих вещей
+        if u * n as f32 + 0.03 >= best.0 as f32 * best.1 { best = (n, u); }
+    }
+    best
+}
+
+/// Зачарование Headhunter с известным номером украденного мода: ищется ровно такая строка, а её число - не ролл, а номер.
+pub fn coded(x: &Row) -> bool { x.kind == Kind::Enchant && x.val.is_some() && x.text.starts_with("When stealing ") }
+
 impl Rows {
+    /// Искать не ровно такую строку, а того же вида с любым украденным модом. false - искали и так без номера.
+    pub fn any_stolen(&mut self) -> bool { let i = self.stolen(); if let Some(i) = i { self.enable(i + 1); } i.is_some() }
+    /// Включённая точная строка, у которой есть двойник «любой мод».
+    pub fn stolen(&self) -> Option<usize> { (1..self.list.len()).map(|i| i - 1).find(|&i| self.list[i].on && coded(&self.list[i]) && self.list[i + 1].alt) }
     pub fn shown(&self, i: usize) -> bool { !(self.list[i].alt && i > 0 && self.list[i - 1].on) }
     /// Клик по строке. Фрактурный мод и его обычный двойник одновременно не ищутся.
     pub fn toggle(&mut self, i: usize) {
@@ -86,7 +115,7 @@ known! {
     attr = "stat_1379411836", attr2 = "stat_2897413282", str_dex = "stat_538848803", str_int = "stat_1535626285", dex_int = "stat_2300185227",
     fire = "stat_3372524247", cold = "stat_4220027924", light = "stat_1671376347", chaos = "stat_2923486259", ele = "stat_2901986750", all_res = "stat_3128852541",
     fire_cold = "stat_2915988346", cold_light = "stat_4277795662", fire_light = "stat_3441501978", fire_chaos = "stat_378817135", cold_chaos = "stat_3393628375", light_chaos = "stat_3465022881",
-    ms = "stat_2250533757", phys_pct = "stat_1509134228", add_phys = "stat_1940865751", add_fire = "stat_709508406", add_cold = "stat_1037193709", add_light = "stat_3336890334",
+    ms = "stat_2250533757", phys_pct = "stat_1509134228", add_phys = "stat_1940865751", add_fire = "stat_709508406", add_cold = "stat_1037193709", add_light = "stat_3336890334", att_fire = "stat_1573130764", att_cold = "stat_4067062424", att_light = "stat_1754445556",
     las = "stat_210067635", lcrit = "stat_518292764", lcrit_pct = "stat_2375316951", spirit = "stat_3981240776", rarity = "stat_3917489142",
 }
 
@@ -293,7 +322,12 @@ pub fn build(it: &Item, db: &Db, k: &Known) -> Rows {
         }
     }
 
+    // урон стихиями к атакам: каждый мод со своей стихией, а ищут обычно их сумму
+    let ele = |a: &Acc| !weapon && matches!(a.kind, Kind::Explicit | Kind::Fractured | Kind::Desecrated | Kind::Crafted) && a.hits.len() == 1 && [k.att_fire, k.att_cold, k.att_light].contains(&a.hits[0].stat);
+    let el: Vec<(f32, f32, f32, Option<u8>, Gen)> = acc.iter().filter(|a| ele(a)).map(|a| (a.v, a.nums.first().map_or(a.v, |n| n.v), a.nums.get(1).map_or(a.v, |n| n.v), a.tier, a.gen)).collect();
+
     for a in acc {
+        let in_ele = ele(&a);
         let id = a.hits[0].stat;
         let ty = match a.kind { Kind::Implicit => Ty::Implicit, Kind::Enchant => Ty::Enchant, Kind::Rune => Ty::Rune, Kind::Skill => Ty::Skill, _ => if cat == "sanctum.relic" { Ty::Sanctum } else { Ty::Explicit } };
         let sec = match a.kind { Kind::Enchant | Kind::Rune => 3, Kind::Implicit | Kind::Skill => 4, _ => 5 };
@@ -332,6 +366,7 @@ pub fn build(it: &Item, db: &Db, k: &Known) -> Rows {
         if matches!(a.kind, Kind::Rune) || (cat == "map.waystone" && affix) { x.hidden = true; }
         if a.kind == Kind::Implicit && cat == "map.tablet" { x.q = Q::Info; x.min = None; x.val = None; x.text = x.text.split('\n').next().unwrap_or("").trim().to_string(); }
         if a.kind == Kind::Skill && matches!(x.val, None) { x.q = Q::Info; }
+        if in_ele { x.hidden = true; }
         x.covered = x.hidden;
         // порчу и помазание прятать нельзя: это отдельный вид модов, и за него платят отдельно
         if a.kind == Kind::Enchant { x.hidden = false; }
@@ -339,6 +374,8 @@ pub fn build(it: &Item, db: &Db, k: &Known) -> Rows {
         if let Some((text, h, t, g)) = a.frac.filter(|f| db.stats[f.1.stat as usize].mask & Ty::Fractured.bit() != 0) {
             let mut f = x.clone();
             f.kind = Kind::Fractured; f.text = text; f.hidden = false;
+            // в сумме урона стихий учтён и он, но за саму фрактурность платят отдельно
+            if in_ele { f.covered = false; }
             f.q = Q::Stat(vec![format!("fractured.{}", db.stats[h.stat as usize].id)]);
             f.lo = h.lo; f.hi = h.hi; f.tier = side(g, t); f.tier_gen = g;
             if h.has_value { f.val = Some(h.v); f.min = None; f.max = None; if f.lower { f.max = Some(h.v) } else { f.min = Some(h.v) } }
@@ -347,7 +384,7 @@ pub fn build(it: &Item, db: &Db, k: &Known) -> Rows {
             r.push(f.clone());
             // мод бывает только фрактурным - обычного двойника у него нет
             if a.hits.iter().all(|h| db.stats[h.stat as usize].mask & Ty::Explicit.bit() == 0) { continue; }
-            x.kind = Kind::Explicit; x.alt = true; x.hidden = false;
+            x.kind = Kind::Explicit; x.alt = true; x.hidden = in_ele;
             // Такой же мод есть и обычным: показываем оба порознь, как в игре. Трейд хранит их одной суммой, складывает их уже запрос.
             if let Some((text, _, v, lo, hi, t, g)) = a.rest {
                 let mut two = x.clone();
@@ -359,6 +396,30 @@ pub fn build(it: &Item, db: &Db, k: &Known) -> Rows {
                 continue;
             }
         }
+        // «When stealing Periodically Enrages…»: рядом - такая же строка с любым украденным модом, она видна, когда точная выключена
+        if x.kind == Kind::Enchant && x.text.starts_with("When stealing ") {
+            let mut any = x.clone();
+            (any.alt, any.val, any.min, any.max) = (true, None, None, None);
+            if let Some(i) = any.text.find(", instead ") { any.text = format!("When stealing any modifier{}", &any.text[i..]); }
+            // номера этого мода не знаем: свою строку просто показываем, а искать можно только любую такую же
+            if x.val.is_none() { x.q = Q::Info; any.alt = false; }
+            // у названия два номера: тот же мод записан дважды, числа подставит запрос
+            else if let Q::Stat(ids) = &mut x.q { let n = crate::data::stolen_all(&x.text).len(); if n > 1 && ids.len() == 1 { *ids = vec![ids[0].clone(); n]; } }
+            x.max = x.val;
+            r.push(x); r.push(any);
+            continue;
+        }
+        r.push(x);
+    }
+    if !el.is_empty() {
+        let (n, part) = steps(&el.iter().map(|e| e.0).collect::<Vec<_>>());
+        let mut x = blank(Kind::Pseudo, 5, "", format!("Adds {} to {} total Elemental Damage to Attacks", fmt(el.iter().map(|e| e.1).sum()), fmt(el.iter().map(|e| e.2).sum())));
+        x.val = Some(el.iter().map(|e| e.0).sum()); x.min = x.val;
+        x.q = Q::Sum(["stat_1573130764", "stat_4067062424", "stat_1754445556"].map(|s| format!("explicit.{s}")).to_vec(), n, part);
+        let top = el.iter().min_by_key(|e| e.3.unwrap_or(99)).map_or((None, Gen::None), |e| (e.3, e.4));
+        x.tier_gen = top.1;
+        x.tier = match top { (Some(t), Gen::Prefix) => format!("P{t}"), (Some(t), Gen::Suffix) => format!("S{t}"), _ => String::new() };
+        x.stat = ELE;
         r.push(x);
     }
     if sums_on {
@@ -492,7 +553,7 @@ pub fn choose(r: &mut Rows, it: &Item, db: &Db) {
             (Kind::Skill, _) => x.on = !unique && caster && x.val.unwrap_or(0.0) >= 19.0,
             // порчу ищем, только если за неё платят; помазание новый хозяин сделает своё, а поиск по нему почти всегда пуст
             // зачарование Headhunter заметно в цене: 27.12.2026 пояс с ним от 280 див, без него от 269
-            (Kind::Enchant, _) => x.on = !x.covered && !x.text.starts_with("Allocates") && (x.text.starts_with("When stealing ") || wanted(&x.text, small) >= 0.4),
+            (Kind::Enchant, _) => x.on = !x.covered && !x.alt && !matches!(x.q, Q::Info) && !x.text.starts_with("Allocates") && (x.text.starts_with("When stealing ") || wanted(&x.text, small) >= 0.4),
             _ => {}
         }
     }
@@ -524,7 +585,7 @@ fn market(cat: &str) -> f32 {
 const TOGETHER: f32 = 0.7;
 fn by_tier(x: &Row, it: &Item, g: Option<&crate::estimate::Group>, small: bool) -> f32 {
     let line = |v: f32, t: &[(f32, f32)]| { let i = t.iter().position(|p| v < p.0).unwrap_or(t.len()); if i == 0 { t[0].1 } else if i == t.len() { t[i - 1].1 } else { let (a, b) = (t[i - 1], t[i]); a.1 + (b.1 - a.1) * (v - a.0) / (b.0 - a.0) } };
-    if !matches!(x.q, Q::Num(..) | Q::Stat(_)) { return 0.0; }
+    if !matches!(x.q, Q::Num(..) | Q::Stat(_) | Q::Sum(..)) { return 0.0; }
     if x.text.contains("uses remaining") { return 0.05; }
     // считаем по выставленной границе: «шире на 10%» и число, введённое рукой, тоже меняют число лотов
     let b = if x.lower { x.max } else { x.min };
@@ -548,7 +609,8 @@ fn by_tier(x: &Row, it: &Item, g: Option<&crate::estimate::Group>, small: bool) 
         }
         Kind::Pseudo => {
             let t = &x.text;
-            if t.contains("Elemental Resistance") { line(v, &[(10.0, 0.1), (37.0, 0.3), (62.0, 0.68), (87.0, 1.18), (112.0, 1.8), (140.0, 2.6)]) }
+            if matches!(x.q, Q::Sum(..)) { line(v, &ELE_SEEN) }
+            else if t.contains("Elemental Resistance") { line(v, &[(10.0, 0.1), (37.0, 0.3), (62.0, 0.68), (87.0, 1.18), (112.0, 1.8), (140.0, 2.6)]) }
             else if t.contains("Chaos") { line(v, &[(5.0, 0.85), (15.0, 1.0), (25.0, 1.75)]) }
             else if t.contains("Life") { line(v, &[(25.0, 0.34), (75.0, 0.44), (125.0, 0.55), (175.0, 0.9), (225.0, 1.35), (300.0, 2.2)]) }
             else if t.contains("Mana") { line(v, &[(25.0, 0.4), (125.0, 0.7), (175.0, 1.1), (300.0, 1.8)]) }
@@ -568,7 +630,7 @@ fn by_tier(x: &Row, it: &Item, g: Option<&crate::estimate::Group>, small: bool) 
 /// На сколько порядков условие сужает поиск. Главное - настоящая частота на вещах того же вида; мнение по тиру помогает, пока примеров мало.
 pub fn narrow(x: &Row, it: &Item, db: &Db, g: Look, def: Option<usize>, small: bool) -> f32 {
     let t = by_tier(x, it, g.g, small);
-    if x.text.contains("uses remaining") || !matches!(x.q, Q::Num(..) | Q::Stat(_)) { return t; }
+    if x.text.contains("uses remaining") || !matches!(x.q, Q::Num(..) | Q::Stat(_) | Q::Sum(..)) { return t; }
     match g.f.and_then(|f| f.pass(x, db, def, 10f32.powf(-0.7 * t))) { Some(p) => -p.clamp(1e-5, 1.0).log10(), None => t }
 }
 /// Сколько лотов найдёт поиск по включённым условиям, log10.
@@ -600,6 +662,8 @@ fn candidates(r: &Rows, it: &Item, db: &Db, g: Look, small: bool) -> Vec<(f32, u
         // обычный двойник выбранного фрактурного мода - тот же самый мод
         let twin = x.alt && i > 0 && r.list[i - 1].on;
         if !affix(x) || x.on || x.hidden || x.covered || twin { continue; }
+        // урон от одного-двух слабых модов цены не делает: сам такой не отмечаем
+        if x.stat == ELE && x.val.map_or(true, |v| v < 14.0) { continue; }
         // Снимок рынка маленький, и оценка порой хвалит любой мод первого тира. Поэтому чем меньше мод обычно ценят, тем меньше ей верим.
         w.push((x.mult.max(0.01).log2().clamp(-1.0, 6.0) * (wanted(&x.text, small) / 0.7).clamp(0.25, 1.0) + 0.5 * worth(x, it, db, small) + 0.9 * own(x) + all(x), i));
     }
@@ -613,7 +677,7 @@ fn candidates(r: &Rows, it: &Item, db: &Db, g: Look, small: bool) -> Vec<(f32, u
     w.sort_by(|a, b| b.0.total_cmp(&a.0));
     w
 }
-fn affix(x: &Row) -> bool { matches!(x.kind, Kind::Explicit | Kind::Desecrated | Kind::Crafted | Kind::Pseudo) && matches!(x.q, Q::Stat(_)) && x.stat != u16::MAX - 10 }
+fn affix(x: &Row) -> bool { matches!(x.kind, Kind::Explicit | Kind::Desecrated | Kind::Crafted | Kind::Pseudo) && matches!(x.q, Q::Stat(_) | Q::Sum(..)) && x.stat != u16::MAX - 10 }
 fn is_small(cat: &str) -> bool { matches!(cat, "map.tablet" | "jewel" | "sanctum.relic") }
 
 /// Какие моды искать сразу, чтобы хватило одного запроса: самые ценные по оценке (mult) и по тому, что обычно покупают,
@@ -642,7 +706,7 @@ pub fn pick(r: &mut Rows, it: &Item, db: &Db, g: Look) {
         return;
     }
     // остались включены урон, защита, дух, фрактурный мод, порча, умение
-    let bare = !r.list.iter().any(|x| x.on && x.stat != u16::MAX - 10 && matches!(x.q, Q::Num(..) | Q::Stat(_)) && !matches!(x.label.as_str(), "Item Level" | "Requires Level" | "Rune Sockets" | "Quality"));
+    let bare = !r.list.iter().any(|x| x.on && x.stat != u16::MAX - 10 && matches!(x.q, Q::Num(..) | Q::Stat(_) | Q::Sum(..)) && !matches!(x.label.as_str(), "Item Level" | "Requires Level" | "Rune Sockets" | "Quality"));
     // готовую вещь покупают ради её модов, а не ради фрактурности: если с ней почти ничего не найдётся, ищем обычный мод
     if expect(r, it, db, g) < ENOUGH + 0.3 { for x in r.list.iter_mut() { if x.kind == Kind::Fractured { x.on = false; } } }
     let mut w = candidates(r, it, db, g, small);
@@ -666,12 +730,15 @@ pub fn habit(r: &mut Rows, it: &Item, db: &Db, g: Look) {
     let kind = memory::kind(it, db);
     let small = is_small(it.category(db));
     let score = |x: &Row| memory::key(x, db).map_or(0.0, |k| t.score(&kind, &k));
-    let bare = |r: &Rows| !r.name_on && !r.list.iter().any(|x| x.on && matches!(x.q, Q::Num(..) | Q::Stat(_)) && x.stat != u16::MAX - 10 && !matches!(x.label.as_str(), "Item Level" | "Requires Level" | "Rune Sockets" | "Quality"));
+    let bare = |r: &Rows| !r.name_on && !r.list.iter().any(|x| x.on && matches!(x.q, Q::Num(..) | Q::Stat(_) | Q::Sum(..)) && x.stat != u16::MAX - 10 && !matches!(x.label.as_str(), "Item Level" | "Requires Level" | "Rune Sockets" | "Quality"));
     let before: Vec<bool> = r.list.iter().map(|x| x.on).collect();
     for x in r.list.iter_mut().filter(|x| x.on) { if score(x) <= -memory::SURE { x.on = false; } }
     // искать прикидка умеет только редкие вещи; для остальных ограничения нет
     let count = |r: &Rows| if it.rarity == Rarity::Rare && g.f.is_some() { expect(r, it, db, g) } else { 9.0 };
-    let mut want: Vec<(f32, usize)> = (0..r.list.len()).filter(|&i| !r.list[i].on && !matches!(r.list[i].q, Q::Info) && !(r.list[i].alt && i > 0 && r.list[i - 1].on)).map(|i| (score(&r.list[i]), i))
+    // раньше стихии включали по одной; теперь их место занимает общая строка, и старая привычка включила бы спрятанный мод вдобавок к ней
+    let whole = r.list.iter().any(|x| x.stat == ELE);
+    let part = |x: &Row| whole && x.covered && x.text.ends_with("damage to Attacks");
+    let mut want: Vec<(f32, usize)> = (0..r.list.len()).filter(|&i| !r.list[i].on && !part(&r.list[i]) && !matches!(r.list[i].q, Q::Info) && !(r.list[i].alt && i > 0 && r.list[i - 1].on)).map(|i| (score(&r.list[i]), i))
         .filter(|c| c.0 >= memory::SURE && memory::key(&r.list[c.1], db).map_or(false, |k| t.strong(&kind, &k, memory::force(&r.list[c.1], it, db)))).collect();
     want.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, i) in want {
@@ -717,7 +784,7 @@ pub fn refine(r: &mut Rows, it: &Item, db: &Db, g: Look, total: u32) -> bool {
 /// Хороший фрактурный мод на вещи, которую ещё можно крафтить, ищем именно фрактурным: за основу под крафт платят больше.
 fn prefer_fractured(r: &mut Rows, it: &Item) {
     for i in 1..r.list.len() {
-        if !r.list[i].alt { continue; }
+        if !r.list[i].alt || r.list[i].kind == Kind::Enchant { continue; }
         let good = it.modifiable() && tier(&r.list[i - 1]) <= 2 && !junk(&r.list[i - 1].text);
         r.list[i - 1].on = good;
         if good { r.list[i].on = false; }
@@ -732,7 +799,7 @@ pub fn roll(x: &Row) -> Option<f32> { x.tier.strip_suffix('%').and_then(|t| t.pa
 pub fn spread(r: &mut Rows, p: f32) {
     for x in r.list.iter_mut() {
         let Some(v) = x.val else { continue };
-        if matches!(x.label.as_str(), "Item Level" | "Rune Sockets" | "Waystone Tier" | "Modifiers" | "Requires Level" | "Sockets" | "Level") || x.stat == u16::MAX - 10 { continue; }
+        if coded(x) || matches!(x.label.as_str(), "Item Level" | "Rune Sockets" | "Waystone Tier" | "Modifiers" | "Requires Level" | "Sockets" | "Level") || x.stat == u16::MAX - 10 { continue; }
         let d = v.abs() * p;
         // Крупные числа округляем в безопасную сторону. Мелкие целые («+4 к уровню умений», «2 духа») дробными не бывают:
         // на 10% слабее, чем +4, - это всё те же +4, а не 3.6

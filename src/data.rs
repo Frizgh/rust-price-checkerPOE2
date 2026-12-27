@@ -64,8 +64,30 @@ pub struct Line { pub text: String, pub nf: String, pub nums: Vec<Num> }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit { pub stat: u16, pub v: f32, pub lo: f32, pub hi: f32, pub has_value: bool, pub neg: bool }
 
-/// Зачарования Headhunter: «When stealing Periodically Enrages, instead gain a random…». На месте решётки у трейда не число,
-/// а название украденного мода монстра, и какое оно, он не различает. И «Greater Forgemark»: у трейда в скобках стоит вид вещи.
+/// Моды монстров, которые крадёт Headhunter, по номерам трейда от 1. В файлах игры этого списка в открытом виде нет: 27.12.2026 собран
+/// поисками по каждому номеру. Пустая строка - на трейде пояса с таким номером не было.
+pub const STOLEN: &[&str] = &[
+    "Extra Fire Damage", "Extra Cold Damage", "Trail of Fire", "Hasted", "Extra Crits", "Stuns", "Armoured", "Evasive",
+    "Extra Energy Shield", "Always Poisons", "Always Bleeds", "Periodically unleashes Fire", "Periodically unleashes Ice", "Periodically unleashes Lightning", "Increased Stun Threshold", "Stun Resistant",
+    "Fire Resistant", "Cold Resistant", "Lightning Resistant", "Breaks Armour", "Accurate", "Extra Chaos Damage", "Regenerates Life", "Additional Projectiles",
+    "Increased Area of Effect", "All Damage Ignites", "All Damage Chills", "Lightning Mirage When Hit", "Trail of Fire", "Trail of Ice", "Trail of Lightning", "Slow Resistant",
+    "Crit Resistant", "Chaos Resistant", "Periodic Fire Explosions", "Periodic Cold Explosions", "Periodic Lightning Explosions", "Periodic Elemental Explosions", "Extra Physical Damage Aura", "Haste Aura",
+    "Energy Shield Aura", "Elemental Resistance Aura", "Temporal Bubble", "Hinder Aura", "Prevents Recovery Above 50%", "Periodic Invulnerability Aura", "Siphons Mana and Deals Lightning Damage", "Heals Allies and Suppresses Foe Recovery",
+    "Siphons Flask Charges", "Reviving Minions", "Damage Taken From Minions First", "Shroud Walker", "Periodically Enrages", "Explodes Nearby Corpses", "Lightning Mirage When Hit", "Magma Barrier",
+    "Conjures Ice Prisons", "Conjures Flamewalls", "Conjures Lightning Storms", "Extra Energy Shield", "Volatile Plants", "Volatile Crag", "Proximal Tangibility", "Bombardier",
+    "Soul Eater", "Empowered Periodic Invulnerability Aura", "Siphons Mana and Deals Lightning Damage", "Empowered Reviving Minions", "Shroud Walker", "Enraged", "Lightning Mirages When Hit", "Empowering Volatile Plants",
+    "Empowering Volatile Crag",
+];
+/// Номера украденного мода в строке «When stealing Periodically Enrages, instead gain…». Бывает и два: «Trail of Fire» у монстров разной силы
+/// называется одинаково, и по поясу не понять, который из них. Пусто - такого названия в списке нет.
+pub fn stolen_all(text: &str) -> Vec<f32> {
+    let Some(rest) = text.strip_prefix("When stealing ") else { return Vec::new() };
+    let Some(name) = rest.find(", instead ").map(|i| rest[..i].trim()) else { return Vec::new() };
+    STOLEN.iter().enumerate().filter(|(_, n)| !n.is_empty() && n.eq_ignore_ascii_case(name)).map(|(i, _)| i as f32 + 1.0).collect()
+}
+pub fn stolen(text: &str) -> Option<f32> { stolen_all(text).first().copied() }
+/// Зачарования Headhunter: «When stealing Periodically Enrages, instead gain a random…»: на месте решётки у трейда не число, а название
+/// украденного мода монстра. И «Greater Forgemark»: у трейда в скобках стоит вид вещи.
 fn worded(l: &Line, cat: &str) -> Option<Line> {
     if l.nf.ends_with("forgemark") {
         let kind = match cat.split('.').next()? { "armour" => "armour", "weapon" => "weapons", "accessory" => "jewellery", "jewel" => "jewel", _ => return None };
@@ -262,8 +284,9 @@ impl Db {
         if out.is_empty() {
             let Some(w) = worded(l, class.map_or("", |c| self.classes[c as usize].1)) else { return };
             self.find_as(&w, ty, gen, mod_name, class, false, out);
-            // числа тут нет и на трейде: ищем просто такую строку
-            for h in out.iter_mut() { *h = Hit { v: 0.0, lo: 0.0, hi: 0.0, has_value: false, ..*h }; }
+            // мод монстра трейд хранит номером: знаем номер - найдём ровно такую строку, не знаем - любую этого вида
+            let n = stolen(&l.text);
+            for h in out.iter_mut() { let v = n.unwrap_or(0.0); *h = Hit { v, lo: v, hi: v, has_value: n.is_some(), ..*h }; }
         }
     }
     #[allow(clippy::too_many_arguments)]

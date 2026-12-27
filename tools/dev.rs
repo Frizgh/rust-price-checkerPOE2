@@ -468,6 +468,12 @@ fn draw(a: &[String]) {
                 app.reply(sid(&c, "/fetch/"), 200, &|_| String::new(), &std::fs::read_to_string(format!("{dir}/r_fetch.json")).unwrap(), now + 300);
                 app.view.as_mut().unwrap().left = 3;
             }
+            // не нашлось ничего; «drop» - нажали кнопку под этим
+            "none" | "drop" => {
+                let c = app.act(if s == "none" { Act::Search } else { Act::DropNext }, now + 5000);
+                let id = c.iter().find_map(|x| if let pricecheck::app::Cmd::Http { id, url, .. } = x { url.contains("/search/").then_some(*id) } else { None }).expect("нет запроса поиска");
+                app.reply(id, 200, &|_| String::new(), r#"{"id":"q","total":0,"result":[]}"#, now + 5100);
+            }
             // нашлось слишком много: цена занижена
             "loose" => { let v = app.view.as_mut().unwrap(); v.total = 8335; v.loose = true; }
             "refine" => app.view.as_mut().unwrap().hover = Act::Refine,

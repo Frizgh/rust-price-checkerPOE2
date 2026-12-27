@@ -16,7 +16,10 @@ pub const fn hash(s: &str) -> u32 {
 const TIER: u32 = hash("map_filters.map_tier");
 const GEM: u32 = hash("misc_filters.gem_level");
 const AREA: u32 = hash("misc_filters.area_level");
-fn exact(id: u32) -> bool { matches!(id, TIER | GEM | AREA) }
+fn exact(id: u32) -> bool { matches!(id, TIER | GEM | AREA) || coded(id) }
+/// Зачарования Headhunter: число в них - номер украденного мода. Без номера искали любой.
+const STEAL: [u32; 5] = [hash("enchant.stat_1263439668"), hash("enchant.stat_507999380"), hash("enchant.stat_4029996157"), hash("enchant.stat_1030618737"), hash("enchant.stat_3139889462")];
+fn coded(id: u32) -> bool { STEAL.contains(&id) }
 /// Числа, которые делают цену карты: Monster Effectiveness и Monster Rarity. Поиск с 13 ничего не говорит о карте с 45: цена растёт в десятки раз.
 const EFF: u32 = hash("map_filters.map_magic_monsters");
 const RARE: u32 = hash("map_filters.map_rare_monsters");
@@ -61,10 +64,22 @@ impl Sign {
             let one = g.get("type").str() == "and";
             // «любой из номеров одного мода» - это один мод; «не меньше стольких-то из» - уже послабление
             let alt = !one && g.get("value").get("min").num() == Some(1.0) && g.get("filters").arr().iter().map(|f| tail(f.get("id").str())).all(|t| t == tail(g.get("filters").arr()[0].get("id").str()));
-            if !one && !alt { s.partial = true; }
             let f = g.get("filters").arr();
+            // «сумма ступенями» (`rows::Q::Sum`): каждый мод встречается столько раз, сколько ступеней должно сработать
+            let n = g.get("value").get("min").num().unwrap_or(0.0) as usize;
+            let mut who: Vec<&str> = Vec::new();
+            for x in f { let id = x.get("id").str(); if !who.contains(&id) { who.push(id); } }
+            let v: Vec<f64> = f.iter().filter_map(|x| x.get("value").get("min").num()).collect();
+            let (low, top) = v.iter().fold((f64::MAX, 0.0f64), |a, v| (a.0.min(*v), a.1.max(*v)));
+            let even = who.iter().all(|w| f.iter().filter(|x| x.get("id").str() == *w).count() == n);
+            if !one && n >= 2 && who.len() >= 2 && even && v.len() == f.len() && f.len() == n * who.len() && (top / low / n as f64 - 1.0).abs() < 0.05 {
+                let top = top as f32;
+                s.nums.push(Num { id: hash(&sum_id(&who)), lo: top, hi: f32::NAN, tight: false });
+                continue;
+            }
+            if !one && !alt { s.partial = true; }
             let mut add = |id: &str, v: &J| s.nums.push(Num { id: hash(id), lo: edge(v, "min"), hi: edge(v, "max"), tight: false });
-            if alt { if let Some(x) = f.first() { add(&f.iter().map(|x| x.get("id").str()).collect::<Vec<_>>().join("|"), x.get("value")); } } else { for x in f { add(x.get("id").str(), x.get("value")); } }
+            if alt { if let Some(x) = f.first() { add(&any_id(&f.iter().map(|x| x.get("id").str()).collect::<Vec<_>>()), x.get("value")); } } else { for x in f { add(x.get("id").str(), x.get("value")); } }
         }
         if let J::Obj(o) = q.get("filters") { for (g, v) in o.iter() { if let J::Obj(o) = v.get("filters") { for (k, v) in o.iter() {
             let name = format!("{g}.{k}");
@@ -159,6 +174,8 @@ impl Memory {
         for n in self.notes.iter().filter(|n| n.good && n.total < crate::trade::CAP && n.ask.what == ask.what && !n.ask.partial && !ask.partial && n.ask.nums.len() == ask.nums.len() && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep) {
             let mut near = 1.0f32;
             let fits = n.ask.nums.iter().zip(&ask.nums).all(|(q, a)| {
+                // искали такую же строку с любым украденным модом: для пояса с одним из них это нижняя цена
+                if q.id == a.id && coded(q.id) && q.lo.is_nan() && q.hi.is_nan() { near = near.min(0.9); return true; }
                 if q.id != a.id || q.lo.is_nan() != a.lo.is_nan() || q.hi.is_nan() != a.hi.is_nan() || exact(q.id) && !(same(q.lo, a.lo) && same(q.hi, a.hi)) { return false; }
                 if !a.lo.is_nan() { let r = q.lo / a.lo; if a.lo > 0.0 { if !(slack(q.id)..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.lo != a.lo { return false; } }
                 if !a.hi.is_nan() { let r = a.hi / q.hi; if a.hi > 0.0 { if !(0.5..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.hi != a.hi { return false; } }
@@ -168,7 +185,7 @@ impl Memory {
             let score = near.min(1.0) - now.saturating_sub(n.time) as f32 / 864_000.0;
             if fits && best.map_or(true, |b| score >= b.0) { best = Some((score, n)); }
         }
-        best.map(|b| { let n = b.1; (n, n.ask.nums.iter().zip(&ask.nums).any(|(q, a)| q.lo < a.lo * 0.87 || a.hi < q.hi * 0.87)) })
+        best.map(|b| { let n = b.1; (n, n.ask.nums.iter().zip(&ask.nums).any(|(q, a)| q.lo < a.lo * 0.87 || a.hi < q.hi * 0.87 || q.lo.is_nan() && !a.lo.is_nan())) })
     }
     pub fn iter(&self) -> impl Iterator<Item = &Note> { self.notes.iter() }
     /// Последний поиск ровно этой же вещи.
@@ -179,6 +196,9 @@ impl Memory {
 
 /// Чем строка окна отличается от других для памяти о выборе.
 pub fn key(x: &Row, db: &Db) -> Option<String> {
+    // «любой украденный мод» - запасной вопрос, а не привычка
+    if x.alt && x.kind == Kind::Enchant { return None; }
+    if x.stat == crate::rows::ELE { return Some("pele".into()); }
     crate::freq::key(x, db).or_else(|| match (&x.kind, &x.q) { (_, Q::Info) => None, (Kind::Prop | Kind::State, _) if !x.label.is_empty() => Some(format!("l{}", x.label)), (_, Q::Modifiable) => Some("lModifiable".into()), _ => None })
 }
 /// Для каких вещей выбор общий: у уников важны свои роллы, у остальных всё решает вид вещи.
@@ -231,12 +251,17 @@ pub fn force(x: &Row, it: &Item, db: &Db) -> f32 {
 }
 
 /// Номер строки в вопросе к трейду; None - строка чисел не требует.
-pub fn id(x: &Row) -> Option<String> { match &x.q { Q::Num(g, k) => Some(format!("{g}.{k}")), Q::Stat(ids) if !ids.is_empty() => Some(ids.join("|")), _ => None } }
+pub fn id(x: &Row) -> Option<String> { match &x.q { Q::Num(g, k) => Some(format!("{g}.{k}")), Q::Stat(ids) if !ids.is_empty() => Some(any_id(ids)), Q::Sum(ids, ..) => Some(sum_id(ids)), _ => None } }
+/// Любой из номеров одного мода. Один и тот же номер дважды (два названия у Headhunter) - это просто он.
+fn any_id<S: AsRef<str>>(ids: &[S]) -> String { if ids.iter().all(|i| i.as_ref() == ids[0].as_ref()) { ids[0].as_ref().to_string() } else { ids.iter().map(|i| i.as_ref()).collect::<Vec<_>>().join("|") } }
+/// Сумма нескольких модов: чья она, видно по номерам, сколько в ней ступеней - уже подробности запроса.
+fn sum_id<S: AsRef<str>>(ids: &[S]) -> String { format!("sum.{}", ids.iter().map(|i| i.as_ref()).collect::<Vec<_>>().join("+")) }
 
 /// Возвращает окну галочки и числа из прежнего вопроса к трейду. `nums` - брать ли и числа.
 pub fn put_back(r: &mut Rows, ask: &Sign, nums: bool) {
     let at = |id: &str| ask.nums.iter().find(|n| n.id == hash(id));
     let flag = |id: &str| ask.flags.contains(&hash(id));
+    let lo = |n: Option<&Num>| n.map_or(f32::NAN, |n| n.lo);
     // В таблице из базы цен условий без чисел нет, только общий отпечаток вопроса. Тогда редкость, базу и «без порчи» оставляем как в окне:
     // так и спрашивает сборщик, а если вопрос был другим, отпечаток не сойдётся.
     let known = !ask.flags.is_empty();
@@ -244,13 +269,24 @@ pub fn put_back(r: &mut Rows, ask: &Sign, nums: bool) {
     for x in r.list.iter_mut() {
         let id = match &x.q {
             Q::Num(g, k) => format!("{g}.{k}"),
-            Q::Stat(ids) if !ids.is_empty() => ids.join("|"),
+            Q::Stat(ids) if !ids.is_empty() => any_id(ids),
+            Q::Sum(ids, ..) => sum_id(ids),
             Q::Modifiable => { if known { x.on = flag("misc_filters.mirrored"); } continue }
             Q::Opt(g, k, _) => { if known { x.on = flag(&format!("{g}.{k}")); } continue }
             _ => continue,
         };
         let Some(n) = at(&id) else { x.on = false; continue };
+        // у зачарования Headhunter две строки с одним номером: точная и «любой мод»; какую искали, видно по числу
+        if coded(n.id) { x.on = if x.val.is_some() { x.val == Some(n.lo) } else { n.lo.is_nan() || !x.alt }; continue; }
         x.on = true;
+        // В вопросе стоит сумма, которую ступени гарантируют, а в окне - та, что искали: переводим обратно, иначе порог сползал бы с каждым разом.
+        if let Q::Sum(_, n, part) = &x.q {
+            if nums && !lo(at(&id)).is_nan() {
+                let v = lo(at(&id)) / (*n as f32 * part);
+                x.min = Some(x.val.filter(|w| (v - w).abs() < w * 0.015).unwrap_or((v * 10.0).round() / 10.0));
+            }
+            continue;
+        }
         // у мода с обратным знаком и у мода из двух частей число в вопросе не то, что в окне
         if nums && x.part == 0 && !id.starts_with('-') { if !n.lo.is_nan() || !n.hi.is_nan() { x.min = Some(n.lo).filter(|v| !v.is_nan()); x.max = Some(n.hi).filter(|v| !v.is_nan()); } }
     }

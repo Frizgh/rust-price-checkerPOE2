@@ -329,12 +329,18 @@ pub struct Fix { /// На сколько удвоений сдвинуть оц�
 
 /// Что из вещи было условием поиска: включённые строки окна в числах оценки. None - среди условий есть такое, которого оценка не знает:
 /// молча забыть его нельзя, иначе цена полного набора досталась бы вещам без него.
-pub fn asked(r: &crate::rows::Rows, f: &Facts) -> Option<Vec<(u16, f32)>> {
+pub fn asked(r: &crate::rows::Rows, f: &Facts, k: &Known) -> Option<Vec<(u16, f32)>> {
     use crate::rows::{Kind, Q};
     let mut o: Vec<(u16, f32)> = Vec::new();
-    for x in r.list.iter().filter(|x| x.on && matches!(x.q, Q::Stat(_) | Q::Num(..))) {
+    for x in r.list.iter().filter(|x| x.on && matches!(x.q, Q::Stat(_) | Q::Num(..) | Q::Sum(..))) {
         // уровень, гнёзда, качество и число использований на цену набора модов почти не влияют
         if matches!(x.label.as_str(), "Item Level" | "Requires Level" | "Rune Sockets" | "Quality" | "Sockets" | "Level") || x.stat == u16::MAX - 10 { continue; }
+        // «всего урона стихиями» оценка знает по частям: какие стихии на вещи есть, те и требовали
+        if x.stat == crate::rows::ELE {
+            let part = match (x.min, x.val) { (Some(m), Some(v)) if v > 0.0 => (m / v).clamp(0.0, 1.0), _ => 1.0 };
+            for s in [k.att_fire, k.att_cold, k.att_light] { let v = have(f, s) * part; if v > 0.0 && v.is_finite() && !o.iter().any(|q| q.0 == s) { o.push((s, v)); } }
+            continue;
+        }
         let code = match (x.kind, x.label.as_str()) {
             (Kind::Prop, l) => match l { "DPS" => PROP | T_DPS as u16, "Physical DPS" => PROP | T_PDPS as u16, "Elemental DPS" => PROP | T_EDPS as u16, "Armour" => PROP | T_AR as u16, "Evasion Rating" => PROP | T_EV as u16, "Energy Shield" => PROP | T_ES as u16, "Spirit" => PROP | T_SPIRIT as u16, _ => return None },
             (Kind::Pseudo, _) if x.stat >= u16::MAX - 5 && x.stat < u16::MAX => PROP | (T_RES as u16 + (u16::MAX - 1 - x.stat)),

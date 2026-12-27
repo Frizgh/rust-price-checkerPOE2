@@ -13,6 +13,7 @@ words! {
     broad: "Шире (-10%)", "Broad (-10%)";
     relax: "Если пусто, искать без одного мода", "If nothing found, allow a missing mod";
     drop_first: "Искать без одного мода", "Allow one missing mod";
+    any_stolen: "Искать с любым украденным модом", "Search with any stolen modifier";
     drop_next: "Искать без ещё одного мода", "Allow one more missing mod";
     miss1: "Ровно таких нет. Здесь у вещей не хватает одного любого мода из выбранных", "No exact matches. These items lack any one of the selected mods";
     miss_n: "Ровно таких нет. Здесь может не хватать модов из выбранных:", "No exact matches. Selected mods that may be missing:";

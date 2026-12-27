@@ -48,6 +48,10 @@ pub fn query(it: &Item, r: &Rows, db: &Db, o: Opts, miss: usize) -> String {
             Q::Num(g, id) => { let v = range(x.min, x.max); if !v.is_empty() { set(g, format!("\"{id}\":{{{v}}}")); } }
             Q::Opt(g, id, v) => set(g, format!("\"{id}\":{{\"option\":\"{v}\"}}")),
             Q::Modifiable => for id in ["corrupted", "mirrored", "sanctified"] { set("misc_filters", format!("\"{id}\":{{\"option\":\"false\"}}")); },
+            Q::Stat(ids) if ids.len() > 1 && crate::rows::coded(x) => {
+                let f: Vec<String> = crate::data::stolen_all(&x.text).iter().map(|n| format!("{{\"id\":{},\"value\":{{\"min\":{n},\"max\":{n}}}}}", quote(&ids[0]))).collect();
+                groups.push(format!("{{\"type\":\"count\",\"value\":{{\"min\":1}},\"filters\":[{}]}}", f.join(",")));
+            }
             Q::Stat(ids) => {
                 let v = range(x.min, x.max);
                 // «-номер»: у этого варианта мода трейд хранит число с противоположным знаком
@@ -58,6 +62,14 @@ pub fn query(it: &Item, r: &Rows, db: &Db, o: Opts, miss: usize) -> String {
                     1 => and.push(f(&ids[0])),
                     _ => groups.push(format!("{{\"type\":\"count\",\"value\":{{\"min\":1}},\"filters\":[{}]}}", ids.iter().map(f).collect::<Vec<_>>().join(","))),
                 }
+            }
+            Q::Sum(ids, n, part) => {
+                let u = x.min.unwrap_or(0.0) * part;
+                // поле пустое - просто «любой из этих модов»
+                if u <= 0.0 { groups.push(format!("{{\"type\":\"count\",\"value\":{{\"min\":1}},\"filters\":[{}]}}", ids.iter().map(|id| format!("{{\"id\":{}}}", quote(id))).collect::<Vec<_>>().join(","))); continue; }
+                // границу чуть ослабляем при округлении, иначе вещь не попала бы в собственный поиск
+                let f: Vec<String> = ids.iter().flat_map(|id| (1..=*n).map(move |k| format!("{{\"id\":{},\"value\":{{\"min\":{}}}}}", quote(id), ((u * k as f32 * 100.0).floor() / 100.0)))).collect();
+                groups.push(format!("{{\"type\":\"count\",\"value\":{{\"min\":{n}}},\"filters\":[{}]}}", f.join(",")));
             }
             Q::Info => {}
         }
@@ -208,7 +220,7 @@ pub fn parse_lots(s: &str, now_min: i64, rate: impl Fn(&str) -> f32) -> Option<V
             if n == "Level" { o.gem_level = v.split(' ').next().unwrap_or("").parse().unwrap_or(0); }
             if !v.is_empty() { let vals: Vec<&str> = p.get("values").arr().iter().map(|v| v.arr().first().map_or("", |x| x.str())).collect(); o.lines.push((0, format!("{n}: {}", vals.join(", ")), String::new())); }
         }
-        for (k, c) in [("enchantMods", 2u8), ("runeMods", 2), ("implicitMods", 1), ("fracturedMods", 3), ("explicitMods", 1), ("desecratedMods", 4), ("craftedMods", 5)] {
+        for (k, c) in [("enchantMods", 2u8), ("runeMods", 7), ("implicitMods", 6), ("fracturedMods", 3), ("explicitMods", 1), ("desecratedMods", 4), ("craftedMods", 5)] {
             for m in i.get(k).arr() {
                 let t = if let J::Str(s) = m { s.to_string() } else { m.get("description").str().to_string() };
                 let f = m.get("flags");

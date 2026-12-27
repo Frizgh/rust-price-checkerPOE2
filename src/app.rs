@@ -148,11 +148,11 @@ impl App {
         if let Some(n) = self.memory.same_item(text) {
             let mut q = r.clone();
             memory::put_back(&mut q, &n.ask, !n.wide);
-            // До версии 1.1.10 зачарований Headhunter программа не знала: в прошлом поиске их нет не потому, что игрок их убрал
-            if n.time < 1_798_400_000 { for (x, a) in q.list.iter_mut().zip(&r.list) { if a.on && x.kind == rows::Kind::Enchant && x.text.starts_with("When stealing ") { x.on = true; } } }
-            if q.name_on || q.base_on || q.list.iter().any(|x| x.on && matches!(x.q, Q::Num(..) | Q::Stat(_))) {
+            // До версии 1.1.11 ровно такую строку Headhunter программа искать не умела: прошлый поиск был без неё или с любым модом не по выбору игрока
+            if n.time < 1_798_416_000 { for (x, a) in q.list.iter_mut().zip(&r.list) { if x.kind == rows::Kind::Enchant && x.text.starts_with("When stealing ") { x.on = a.on; } } }
+            if q.name_on || q.base_on || q.list.iter().any(|x| x.on && matches!(x.q, Q::Num(..) | Q::Stat(_) | Q::Sum(..))) {
                 // все числа на десятую слабее, чем на вещи, - значит, тогда искали «шире»
-                let k: Vec<f32> = q.list.iter().filter(|x| x.on && !x.lower && x.part == 0 && x.val.map_or(false, |v| v >= 20.0)).filter_map(|x| Some(x.min? / x.val?)).collect();
+                let k: Vec<f32> = q.list.iter().filter(|x| x.on && !x.lower && x.part == 0 && !rows::coded(x) && x.val.map_or(false, |v| v >= 20.0)).filter_map(|x| Some(x.min? / x.val?)).collect();
                 if !k.is_empty() && k.iter().all(|k| (0.85..0.93).contains(k)) { v.mode = 1; }
                 r = q;
             }
@@ -205,9 +205,11 @@ impl App {
         for (_, n) in all.into_iter().take(120) {
             let mut q = r.clone();
             memory::put_back(&mut q, &n.ask, false);
+            // цена известна для зачарования с любым украденным модом, а искать игрок будет ровно своё
+            for i in 1..q.list.len() { if q.list[i].alt && q.list[i].on && rows::coded(&q.list[i - 1]) { q.enable(i - 1); } }
             // На вещи есть ещё и дорогой мод, а тот поиск был без него. Если его цена и так не ниже оценки всей вещи - годится,
             // иначе она занижена, и лучше предложить полный набор. Мод, который игрок на таких вещах снимает сам, не в счёт.
-            let dear = |a: &rows::Row| matches!(a.q, Q::Stat(_) | Q::Num(..)) && !a.covered && !a.hidden && (a.on && a.mult > 1.3 || a.mult > 2.5 && memory::key(a, &self.db).map_or(true, |k| self.taste.score(&kind, &k) > -memory::SURE));
+            let dear = |a: &rows::Row| matches!(a.q, Q::Stat(_) | Q::Num(..) | Q::Sum(..)) && !a.covered && !a.hidden && (a.on && a.mult > 1.3 || a.mult > 2.5 && memory::key(a, &self.db).map_or(true, |k| self.taste.score(&kind, &k) > -memory::SURE));
             if r.list.iter().zip(&q.list).any(|(a, b)| !b.on && main(a)) { continue; }
             let lost = r.list.iter().zip(&q.list).any(|(a, b)| !b.on && !(a.alt && a.stat == b.stat && q.list.iter().any(|x| x.on && x.stat == a.stat)) && dear(a));
             if lost && guess.map_or(true, |g| n.price.div < g * 0.8) { continue; }
@@ -399,7 +401,7 @@ impl App {
     fn nothing(&mut self, now: u64) -> Vec<Cmd> {
         if self.cfg.relax && self.relax < 2 && self.search.roomy(now) { if let Some(c) = self.loosen(now, false) { return c; } }
         let left = self.search.left(now);
-        if let Some(v) = self.view.as_mut() { v.phase = Phase::Done; v.can_drop = v.rows.can_miss(v.miss); v.left = left; v.empty = true; }
+        if let Some(v) = self.view.as_mut() { v.phase = Phase::Done; v.can_drop = v.rows.can_miss(v.miss) || v.rows.stolen().is_some(); v.left = left; v.empty = true; }
         vec![]
     }
 
@@ -541,6 +543,8 @@ impl App {
     /// сам делаю не больше двух: трейд наказывает паузой в 5 и 30 минут. `manual` - игрок сам нажал «искать без ещё одного мода».
     fn loosen(&mut self, now: u64, manual: bool) -> Option<Vec<Cmd>> {
         let v = self.view.as_mut()?;
+        // ровно такой строки Headhunter на трейде нет: сначала ищем такую же с любым украденным модом
+        if v.rows.any_stolen() { self.relax = self.relax.saturating_add(1); return Some(self.start_search(now)); }
         let widen = !manual && !v.widened && v.mode == 0 && v.item.rarity != Rarity::Unique;
         let more = v.rows.can_miss(v.miss);
         let before = trade::query(&v.item, &v.rows, &self.db, v.opts, v.miss);
@@ -625,7 +629,7 @@ impl App {
         // заготовки под крафт оцениваются иначе, их цены обычным вещам не указ
         if rows::blank_base(it, &self.db) { return; }
         let (Some(i), Some(g)) = (group_of(it.category(&self.db)), self.model.guess(it, &self.db, &self.known)) else { return };
-        let Some(ask) = asked(r, &facts(it, &self.db, &self.known, &[])) else { return };
+        let Some(ask) = asked(r, &facts(it, &self.db, &self.known, &[]), &self.known) else { return };
         self.learned.add(Rec { g: i as u8, class: it.class.unwrap_or(0), y: g.div.log2(), real: div.max(1e-4).log2(), day, ask, base: if r.base_on { hash(&it.base) } else { 0 } });
     }
 
@@ -746,7 +750,11 @@ impl App {
     fn edited(&mut self) {
         self.gen += 1;
         self.queue.retain(|j| !j.trade());
-        if let Some(v) = self.view.as_mut() { v.phase = Phase::Idle; v.miss = 0; v.widened = false; }
+        if let Some(v) = self.view.as_mut() {
+            v.phase = Phase::Idle; v.miss = 0; v.widened = false;
+            // верхней границы у суммы нескольких модов нет: трейд такое не умеет, поэтому и поле остаётся пустым
+            for x in v.rows.list.iter_mut() { if matches!(x.q, Q::Sum(..)) { x.max = None; } }
+        }
         self.hint();
     }
 
@@ -939,7 +947,8 @@ impl App {
         }
         let i = match a { Act::Row(i) | Act::Input(i, _) => i, _ => return vec![] };
         let r = &mut v.rows.list[i];
-        let Some(val) = r.val else { return vec![] };
+        // номер украденного мода - не ролл, крутить его нельзя
+        let Some(val) = r.val.filter(|_| !rows::coded(r)) else { return vec![] };
         let step = if val.abs() < 3.0 { 0.1 } else if val.abs() < 20.0 { 1.0 } else { (val.abs() * 0.05).max(1.0) };
         let d = if up { step } else { -step };
         let to_max = matches!(a, Act::Input(_, true)) || (r.lower && !matches!(a, Act::Input(_, false)));
@@ -1004,11 +1013,12 @@ pub fn apply_guess(r: &mut Rows, it: &Item, g: &crate::estimate::Guess, db: &Db,
             "Armour" => dmg(&|s| s.contains("armour")), "Evasion Rating" => dmg(&|s| s.contains("evasion")), "Energy Shield" => dmg(&|s| s.contains("energy shield")),
             "Critical Hit Chance" => dmg(&|s| s.contains("critical hit chance")),
             _ if x.stat >= u16::MAX - 5 && x.stat < u16::MAX => sum((u16::MAX - 1 - x.stat) as usize),
+            _ if x.stat == rows::ELE => it.mods.iter().filter(|m| m.gen != crate::data::Gen::None && m.hits.first().map_or(false, |h| [k.att_fire, k.att_cold, k.att_light].contains(&h.stat))).map(|m| m.group).collect(),
             _ => own,
         };
         ids.sort_unstable(); ids.dedup();
         // У гибридного мода («урон и меткость») цену держит урон: его учли в DPS, а меткости чужую заслугу не приписываем
-        if x.label.is_empty() && x.stat < u16::MAX - 10 {
+        if x.label.is_empty() && x.stat < rows::ELE {
             let me = x.text.clone();
             ids.retain(|i| !it.mods.iter().any(|m| m.group == *i && m.text != me && !m.hits.is_empty() && m.hits[0].stat != x.stat && (strong.contains(&m.hits[0].stat) || (rows::junk(&me) && !rows::junk(&m.text)))));
         }
@@ -1965,11 +1975,152 @@ mod tests {
                 let v = a.view.as_ref().unwrap();
                 assert!(v.item.unknown.is_empty(), "{:?}", v.item.unknown);
                 let r = v.rows.list.iter().find(|r| r.text.starts_with("When stealing")).expect("строки нет");
-                assert!(r.kind == rows::Kind::Enchant && r.on && !r.hidden && r.val.is_none() && r.min.is_none() && r.text == now, "{r:?}");
+                // мод монстра узнали - ищем ровно его, по номеру; не узнали - любую строку этого вида, и написано именно это
+                let n = crate::data::stolen(now);
+                assert!(r.kind == rows::Kind::Enchant && !r.hidden && r.val == n && r.min == n && r.max == n && r.text == now, "{r:?}");
+                let on: Vec<&str> = v.rows.list.iter().filter(|r| r.on && r.text.starts_with("When stealing")).map(|r| r.text.as_str()).collect();
+                assert!(on.len() == 1 && (n.is_some() && on[0] == now || n.is_none() && on[0].starts_with("When stealing any modifier, instead ")), "{on:?}");
                 let q = trade::query(&v.item, &v.rows, &a.db, v.opts, 0);
-                assert!(q.contains(&format!("{{\"id\":\"enchant.stat_{id}\"}}")) && q.contains("\"name\":\"Headhunter\""), "{q}");
+                let want = match n { Some(n) => format!("{{\"id\":\"enchant.stat_{id}\",\"value\":{{\"min\":{n},\"max\":{n}}}}}"), None => format!("{{\"id\":\"enchant.stat_{id}\"}}") };
+                assert!(q.contains(&want) && q.contains("\"name\":\"Headhunter\""), "{q}");
             }
         }
+    }
+
+    #[test]
+    fn elemental_damage_to_attacks_is_searched_as_a_whole() {
+        // скрин игрока: на кольце огонь 18-27 и молния 2-35, а искать можно было только каждую стихию отдельно
+        let ring = |a: &str, b: &str| format!("Item Class: Rings\nRarity: Rare\nGrim Knot\nGold Ring\n--------\nItem Level: 80\n--------\n{{ Prefix Modifier \"A\" (Tier: 4) }}\n{a}\n{{ Prefix Modifier \"B\" (Tier: 3) }}\n{b}\n{{ Prefix Modifier \"C\" (Tier: 1) }}\n35% increased Rarity of Items found\n{{ Suffix Modifier \"D\" (Tier: 1) }}\n+19% to all Elemental Resistances\n");
+        let t = ring("Adds 18 to 27 Fire damage to Attacks", "Adds 2 to 35 Lightning damage to Attacks");
+        let mut a = app();
+        a.on_item(&t, T0);
+        let i = a.view.as_ref().unwrap().rows.list.iter().position(|r| r.stat == rows::ELE).expect("общей строки нет");
+        let r = a.view.as_ref().unwrap().rows.list[i].clone();
+        assert!(r.text == "Adds 20 to 62 total Elemental Damage to Attacks" && r.val == Some(41.0) && r.tier == "P3" && !r.hidden, "{r:?}");
+        // сами моды спрятаны, как и отдельные сопротивления, но остаются под рукой
+        assert_eq!(a.view.as_ref().unwrap().rows.list.iter().filter(|r| r.hidden && !r.on && r.text.contains("damage to Attacks")).count(), 2);
+        if !r.on { a.act(Act::Row(i), T0); }
+        let ask = |a: &App| { let v = a.view.as_ref().unwrap(); trade::query(&v.item, &v.rows, &a.db, v.opts, 0) };
+        let q = ask(&a);
+        // четыре ступени по 9.25 на каждую стихию: 22.5 огня и 18.5 молнии дают ровно по две
+        for id in ["1573130764", "4067062424", "1754445556"] { for v in ["9.25", "18.5", "27.75", "37"] { assert!(q.contains(&format!("{{\"id\":\"explicit.stat_{id}\",\"value\":{{\"min\":{v}}}}}")), "{q}"); } }
+        assert!(q.contains("{\"type\":\"count\",\"value\":{\"min\":4},\"filters\":["));
+        // в памяти это одно условие «сумма от 37», а не послабление
+        let s = Sign::read(LEAGUE, &q).unwrap();
+        assert!(!s.partial && s.nums.iter().any(|n| n.id == hash(&memory::id(&r).unwrap()) && (n.lo - 37.0).abs() < 0.01), "{s:?}");
+        searched(&mut a, T0, 3.0, 60);
+        a.hide();
+        // другое кольцо с тем же общим уроном, но от других стихий: цена та же
+        a.on_item(&ring("Adds 14 to 24 Cold damage to Attacks", "Adds 3 to 42 Lightning damage to Attacks"), T0 + 60_000);
+        assert!(a.view.as_ref().unwrap().known.is_some());
+        // у колечка послабее - уже нет
+        a.hide();
+        a.on_item(&ring("Adds 4 to 7 Cold damage to Attacks", "Adds 1 to 12 Lightning damage to Attacks"), T0 + 60_000);
+        assert!(a.view.as_ref().unwrap().known.is_none());
+        // ту же вещь открыли снова: порог и режим прежние, сколько бы раз её ни искали
+        for n in 0..3u64 {
+            a.hide(); a.cache.clear();
+            a.on_item(&t, T0 + 700_000 + n * 60_000);
+            let v = a.view.as_ref().unwrap();
+            assert!(v.rows.list[i].on && v.rows.list[i].min == Some(41.0) && v.mode == 0, "{:?}", v.rows.list[i]);
+            assert_eq!(ask(&a), q);
+            searched(&mut a, T0 + 700_000 + n * 60_000, 3.0, 60);
+        }
+        // «шире» ослабляет сумму, пустое поле - «любой из этих модов»
+        a.act(Act::Mode(1), T0 + 900_000);
+        assert!(ask(&a).contains("\"min\":4},\"filters\"") && !ask(&a).contains("9.25"));
+        a.view.as_mut().unwrap().rows.list[i].min = None;
+        assert!(ask(&a).contains("{\"type\":\"count\",\"value\":{\"min\":1},\"filters\":[{\"id\":\"explicit.stat_1573130764\"}"));
+        // привычка из прежних версий включать молнию отдельно спрятанный мод не трогает
+        a.hide(); a.cache.clear(); a.memory.clear();
+        let one = { let r = a.on_item(&t, T0 + 950_000); let _ = r; let v = a.view.as_ref().unwrap(); memory::key(v.rows.list.iter().find(|r| r.text.starts_with("Adds 2 to 35")).unwrap(), &a.db).unwrap() };
+        a.taste.add("accessory.ring", &one, true, 1.0, 5.0);
+        a.hide();
+        a.on_item(&t, T0 + 960_000);
+        assert!(a.view.as_ref().unwrap().rows.list.iter().all(|r| !(r.hidden && r.on)));
+        // фрактурный мод стихии остаётся на виду сам, а его обычного двойника заменяет общая строка
+        a.hide();
+        a.on_item(&t.replace("{ Prefix Modifier \"A\"", "{ Fractured Prefix Modifier \"A\"") , T0 + 60_000);
+        let r = &a.view.as_ref().unwrap().rows.list;
+        let fire: Vec<(rows::Kind, bool)> = r.iter().filter(|r| r.text == "Adds 18 to 27 Fire damage to Attacks").map(|r| (r.kind, r.hidden)).collect();
+        assert_eq!(fire, [(rows::Kind::Fractured, false), (rows::Kind::Explicit, true)]);
+        assert!(r.iter().any(|r| r.stat == rows::ELE && r.val == Some(41.0)));
+        // своя вещь всегда находится по своему же запросу, а гарантированная сумма не слишком далека от настоящей
+        for x in 1..40 { for y in 0..40 { for z in [0, 7, 23] {
+            let v: Vec<f32> = [x, y, z].iter().filter(|v| **v > 0).map(|v| *v as f32 * 1.5).collect();
+            let (n, part) = rows::steps(&v);
+            let all: f32 = v.iter().sum();
+            let hit: u32 = v.iter().map(|p| (1..=n as u32).filter(|k| *p + 0.01 >= *k as f32 * part * all).count() as u32).sum();
+            assert!(hit >= n as u32 && (0.66..=1.001).contains(&(n as f32 * part)), "{v:?} {n} {part}");
+        } } }
+    }
+
+    #[test]
+    fn headhunter_line_is_searched_exactly_then_by_kind() {
+        let belt = include_str!("../tests/items/HeadhunterEnchanted.txt");
+        let id = "\"id\":\"enchant.stat_1030618737\"";
+        let n = crate::data::stolen("When stealing Periodically Enrages, instead gain a random Rare Monster Modifier for 20 seconds").expect("номер известен");
+        let exact = format!("{{{id},\"value\":{{\"min\":{n},\"max\":{n}}}}}");
+        let ask = |a: &App| { let v = a.view.as_ref().unwrap(); trade::query(&v.item, &v.rows, &a.db, v.opts, 0) };
+        let mut a = app();
+        a.on_item(belt, T0);
+        let i = a.view.as_ref().unwrap().rows.list.iter().position(|r| r.text.starts_with("When stealing")).unwrap();
+        // вторая строка, «любой мод», пока точная включена, не видна; «шире» и колесо номер не трогают
+        { let r = &a.view.as_ref().unwrap().rows; assert!(r.list[i].on && r.list[i + 1].alt && !r.list[i + 1].on && !r.shown(i + 1) && r.list[i + 1].text == "When stealing any modifier, instead gain a random Rare Monster Modifier for 20 seconds"); }
+        a.act(Act::Mode(1), T0); assert!(ask(&a).contains(&exact), "{}", ask(&a)); a.act(Act::Mode(0), T0);
+        // ровно такого пояса на трейде нет: кнопка ищет с любым модом
+        let c = a.act(Act::Search, T0);
+        let (s, _, b) = http(&c, "/search/").unwrap();
+        assert!(b.unwrap().contains(&exact));
+        a.reply(s, 200, &none, r#"{"id":"q","total":0,"result":[]}"#, T0 + 100);
+        let v = a.view.as_ref().unwrap();
+        assert!(v.phase == Phase::Done && v.can_drop && v.rows.list[i].on);
+        let c = a.act(Act::DropNext, T0 + 2000);
+        let b = http(&c, "/search/").unwrap().2.unwrap();
+        assert!(b.contains(&format!("{{{id}}}")) && !b.contains(&exact));
+        let r = &a.view.as_ref().unwrap().rows;
+        assert!(!r.list[i].on && r.list[i + 1].on && r.shown(i + 1));
+        // цену таких же поясов с любым модом знаем: она показана как «от», а искать предлагаем всё равно своё
+        let mut b = app();
+        b.table.keep = 8 * 86_400;
+        let any = Sign { flags: Vec::new(), ..Sign::read(LEAGUE, &ask(&a)).unwrap() };
+        let note = |ask: Sign, div: f32| Note { time: T0 / 1000 - 4000, text: 0, ask, price: trade::Verdict { div, lo: div, hi: div + 9.0, conf: 2, ..trade::Verdict::default() }, total: 60, good: true, wide: false };
+        b.table.fill(vec![note(any.clone(), 280.0)]);
+        b.on_item(belt, T0);
+        let v = b.view.as_ref().unwrap();
+        assert!(v.known.map_or(false, |k| k.0.div == 280.0 && k.2 == TABLE) && v.least && v.rows.list[i].on && ask(&b).contains(&exact));
+        // точная цена важнее, а цена соседнего номера к этому поясу не относится
+        let mut one = Sign { flags: Vec::new(), ..Sign::read(LEAGUE, &ask(&b)).unwrap() };
+        b.table.fill(vec![note(any.clone(), 280.0), note(one.clone(), 330.0)]);
+        b.hide(); b.on_item(belt, T0);
+        assert!(b.view.as_ref().unwrap().known.map_or(false, |k| k.0.div == 330.0) && !b.view.as_ref().unwrap().least);
+        for q in one.nums.iter_mut() { q.lo += 1.0; q.hi += 1.0; }
+        b.table.fill(vec![note(one, 900.0)]);
+        b.hide(); b.on_item(belt, T0);
+        assert!(b.view.as_ref().unwrap().known.is_none());
+    }
+
+    #[test]
+    fn headhunter_mods_with_the_same_name_are_searched_together() {
+        let belt = include_str!("../tests/items/HeadhunterEnchanted.txt").replace("Periodically Enrages", "Trail of Fire");
+        let all = crate::data::stolen_all("When stealing Trail of Fire, instead gain a random Rare Monster Modifier for 20 seconds");
+        assert_eq!(all, [3.0, 29.0]);
+        let mut a = app();
+        a.on_item(&belt, T0);
+        let i = a.view.as_ref().unwrap().rows.list.iter().position(|r| r.text.starts_with("When stealing")).unwrap();
+        let ask = |a: &App| { let v = a.view.as_ref().unwrap(); trade::query(&v.item, &v.rows, &a.db, v.opts, 0) };
+        let q = ask(&a);
+        assert!(q.contains(r#"{"type":"count","value":{"min":1},"filters":[{"id":"enchant.stat_1030618737","value":{"min":3,"max":3}},{"id":"enchant.stat_1030618737","value":{"min":29,"max":29}}]}"#), "{q}");
+        assert!(!Sign::read(LEAGUE, &q).unwrap().partial);
+        // прошлый поиск этого же пояса возвращает точную строку и цену
+        searched(&mut a, T0, 300.0, 12);
+        a.hide(); a.cache.clear();
+        a.on_item(&belt, T0 + 600_000);
+        let v = a.view.as_ref().unwrap();
+        assert!(v.rows.list[i].on && !v.rows.list[i + 1].on && v.known.is_some());
+        // в списке модов нет пропусков, а повторы - только известные
+        let names = crate::data::STOLEN;
+        assert!(names.len() == 73 && names.iter().filter(|n| n.is_empty()).count() < 5);
     }
 
     #[test]
@@ -1986,7 +2137,7 @@ mod tests {
     fn old_search_does_not_hide_a_newly_known_line() {
         let belt = include_str!("../tests/items/HeadhunterEnchanted.txt");
         let on = |a: &App| { let r = a.view.as_ref().unwrap().rows.list.iter().find(|r| r.text.starts_with("When stealing")).unwrap(); r.on };
-        for (now, back) in [(T0, true), (1_798_400_000_000 + 60_000, false)] {
+        for (now, back) in [(T0, true), (1_798_416_000_000 + 60_000, false)] {
             // игрок искал этот пояс без зачарования: прежняя версия его не знала, а в новой он снял его сам
             let mut a = app();
             a.on_item(belt, now);

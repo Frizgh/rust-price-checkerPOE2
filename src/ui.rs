@@ -9,7 +9,7 @@ use crate::trade::{Lot, Opts, Verdict};
 
 pub const W_MAIN: f32 = 424.0;
 pub const W_FLY: f32 = 128.0;
-pub const W_PREVIEW: f32 = 344.0;
+pub const W_PREVIEW: f32 = 380.0;
 /// Боковая панель «что влияет на цену» и отступ до неё
 pub const W_SIDE: f32 = 270.0;
 pub const GAP: f32 = 6.0;
@@ -17,6 +17,8 @@ pub const GAP: f32 = 6.0;
 // цвета окна
 const BG: Rgba = 0xF2020201; const TITLE: Rgba = 0xF5171513; const BODY: Rgba = 0xF210110E; const EDGE: Rgba = 0xFF21211F; const INPUT: Rgba = 0xFF171513; const IEDGE: Rgba = 0xFF45443D;
 const TXT: Rgba = 0xFFC9C6BC; const DIM: Rgba = 0xFF85837A; const FAINT: Rgba = 0xFF62615B; const WHITE: Rgba = 0xFFFFFFFF; const LBL: Rgba = 0xFF85847F; const MOD: Rgba = 0xFF8E8CF0;
+/// Цвета строк с экрана игры
+const FRACTURED: Rgba = 0xFFB8A56E; const CRAFTED: Rgba = 0xFFCBF1FB; const ENCHANT: Rgba = 0xFFC5DAE8; const RUNE: Rgba = 0xFFA9C4E8;
 const SEL: Rgba = 0xFF373735; /// То же на шапке: металл под плашкой темнее карточки и с рисунком, поэтому она светлее
 const PICKED: Rgba = 0xFF4A4A47; const OFF: Rgba = 0xFF2C2D2A; const GREEN: Rgba = 0xFF3FCB4F; const RED: Rgba = 0xFFD9634F; const ORANGE: Rgba = 0xFFF08A3C;
 
@@ -126,8 +128,8 @@ impl Pen<'_> {
         String::new()
     }
     /// Золотистая черта с угасанием к краям.
-    fn sep(&mut self, y: f32) {
-        let c = W_MAIN / 2.0;
+    /// Разделитель между частями карточки, `c` - её середина.
+    fn sep(&mut self, c: f32, y: f32) {
         self.grad((c - 74.0, y, 74.0, 1.0), 0x00A0683C, 0xFFA0703E, false); self.grad((c, y, 74.0, 1.0), 0xFFA0703E, 0x00A0683C, false);
         self.grad((c - 60.0, y + 1.0, 60.0, 1.0), 0x00604020, 0xA0705030, false); self.grad((c, y + 1.0, 60.0, 1.0), 0xA0705030, 0x00604020, false);
     }
@@ -175,6 +177,8 @@ fn players(l: Lang, n: u32) -> String {
     if l == Lang::En { return format!("{n} player{}", if n == 1 { "" } else { "s" }); }
     format!("{n} {}", if n % 100 / 10 == 1 { "игроков" } else { match n % 10 { 1 => "игрок", 2..=4 => "игрока", _ => "игроков" } })
 }
+/// Свойства, которые игра пишет синим: они выросли от модов и качества.
+fn blue(label: &str) -> bool { label.starts_with("Quality") || matches!(label, "DPS" | "Physical DPS" | "Elemental DPS" | "Physical Damage" | "Elemental Damage" | "Armour" | "Evasion Rating" | "Energy Shield" | "Attacks per Second") }
 fn tier_color(g: Gen, unique: bool) -> Rgba { if unique { 0xFFB08CC1 } else { match g { Gen::Prefix => 0xFFD0605A, Gen::Suffix => 0xFF6FA3D0, _ => DIM } } }
 
 impl View {
@@ -263,18 +267,32 @@ impl View {
     fn plate(&self, p: &mut Pen, y: f32) -> f32 {
         let it = &self.item;
         let two = matches!(it.rarity, Rarity::Unique | Rarity::Rare) && !it.name.is_empty() && !it.unidentified;
+        let abyss = it.mods.iter().any(|m| m.ty == Ty::Desecrated);
+        if two {
+            let name = if it.rarity == Rarity::Unique { Some((self.rows.name_on, Act::Name)) } else { None };
+            self.crest(p, (12.0, y, 400.0), it.rarity, abyss, &[(&it.name, name), (&it.base, Some((self.rows.base_on || self.rows.name_on, Act::Base)))])
+        } else {
+            let base = if it.rarity == Rarity::Currency || self.rows.list.is_empty() { None } else { Some((self.rows.base_on, Act::Base)) };
+            self.crest(p, (12.0, y, 400.0), it.rarity, abyss, &[(&it.base, base)])
+        }
+    }
+    /// Сама шапка: металлическая рама, имя и база. Одна и та же у окна и у подсказки лота. `lines` - строки и можно ли их выбрать щелчком.
+    fn crest(&self, p: &mut Pen, (x, y, w): (f32, f32, f32), rarity: Rarity, abyss: bool, lines: &[(&str, Option<(bool, Act)>)]) -> f32 {
+        let two = lines.len() > 1;
         let h = if two { 55.0 } else { 38.0 };
-        let c = rarity_color(it.rarity);
-        let (x, w) = (12.0, 400.0);
+        let c = rarity_color(rarity);
         // шапка приподнята над карточкой: под ней мягкая тень
         p.grad((x, y + h, w, 9.0), 0xC0000000, 0x00000000, true);
-        if let Some(v) = &mut p.cv { v.paste(x, y, w, h, |pw, ph| p.fs.plate(it.rarity, it.mods.iter().any(|m| m.ty == Ty::Desecrated), pw, ph)); }
-        // строка имени; если её можно искать, то выбранная стоит на такой же плашке, как выбранный мод
-        let line = |p: &mut Pen, s: &str, ty: f32, size: f32, pick: Option<(bool, Act)>| {
+        if let Some(v) = &mut p.cv { v.paste(x, y, w, h, |pw, ph| p.fs.plate(rarity, abyss, pw, ph)); }
+        // у подсказки шапка уже: буквы чуть меньше, чтобы длинное имя помещалось между завитками
+        let k = if w < 390.0 { 0.94 } else { 1.0 };
+        for (i, (s, pick)) in lines.iter().enumerate() {
+            let (ty, size) = if !two { (y + 25.0, 18.5 * k) } else if i == 0 { (y + 23.5, 18.0 * k) } else { (y + 43.5, 16.5 * k) };
             let s = p.fit(Font::Item, size, w - 116.0, s);
             let tw = p.width(Font::Item, size, &s);
-            let x = W_MAIN / 2.0 - tw / 2.0;
-            if let Some((on, a)) = pick {
+            let x = x + w / 2.0 - tw / 2.0;
+            // строка имени; если её можно искать, то выбранная стоит на такой же плашке, как выбранный мод
+            if let Some((on, a)) = *pick {
                 let b = (x - 7.0, ty - size * 0.83, tw + 14.0, size * 1.12);
                 if on { p.rect(b.0, b.1, b.2, b.3, PICKED); } else if self.hover == a { p.rect(b.0, b.1, b.2, b.3, 0x30FFFFFF); }
                 p.hit((b.0 - 4.0, b.1 - 1.0, b.2 + 8.0, b.3 + 2.0), a);
@@ -282,12 +300,7 @@ impl View {
             for (dx, dy) in [(0.0, 1.2), (-0.8, 0.0), (0.8, 0.0)] { p.text(Font::Item, size, x + dx, ty + dy, 0xB0000000, &s); }
             let hot = pick.map_or(false, |k| self.hover == k.1);
             p.text(Font::Item, size, x, ty, if hot { WHITE } else { c }, &s);
-        };
-        if two {
-            let uniq = it.rarity == Rarity::Unique;
-            line(p, &it.name, y + 23.5, 18.0, if uniq { Some((self.rows.name_on, Act::Name)) } else { None });
-            line(p, &it.base, y + 43.5, 16.5, Some((self.rows.base_on || self.rows.name_on, Act::Base)));
-        } else { line(p, &it.base, y + 25.0, 18.5, if it.rarity == Rarity::Currency || self.rows.list.is_empty() { None } else { Some((self.rows.base_on, Act::Base)) }); }
+        }
         y + h
     }
 
@@ -323,7 +336,7 @@ impl View {
             if r.sec == 6 && !button_done { draw_hidden_button(p, &mut y, total_hidden); button_done = true; }
             if r.hidden && !self.show_hidden { hidden += 1; continue; }
             if !self.rows.shown(i) { continue; }
-            if let Some(s) = last { if s != r.sec { y += 4.5; p.sep(y); y += 6.5; if !tiering && r.sec >= 3 && r.sec < 6 { tiering = true; p.text(Font::Item, 10.0, 17.0, y - 1.0, 0xFF77766C, "Tiering"); if any_mult { p.right(Font::Item, 10.0, 407.0, y - 1.0, 0xFF77766C, "Scoring"); } } } }
+            if let Some(s) = last { if s != r.sec { y += 4.5; p.sep(W_MAIN / 2.0, y); y += 6.5; if !tiering && r.sec >= 3 && r.sec < 6 { tiering = true; p.text(Font::Item, 10.0, 17.0, y - 1.0, 0xFF77766C, "Tiering"); if any_mult { p.right(Font::Item, 10.0, 407.0, y - 1.0, 0xFF77766C, "Scoring"); } } } }
             last = Some(r.sec);
             let known = !matches!(r.q, Q::Info);
             let hot = self.hover == Act::Row(i) && known;
@@ -333,7 +346,7 @@ impl View {
                 let x = W_MAIN / 2.0 - (wa + wb) / 2.0;
                 if r.on { p.rect(x - 5.0, y + 1.5, wa + wb + 10.0, 17.5, SEL); } else if hot { p.rect(x - 5.0, y + 1.5, wa + wb + 10.0, 17.5, 0xFF24241F); }
                 p.text(Font::Item, 15.0, x, y + 15.0, LBL, &a);
-                let c = if r.label == "Item Rarity" { rarity_color(self.item.rarity) } else if matches!(r.label.as_str(), "Quality" | "DPS" | "Physical DPS" | "Elemental DPS" | "Armour" | "Evasion Rating" | "Energy Shield" | "Attacks per Second") { MOD } else { WHITE };
+                let c = if r.label == "Item Rarity" { rarity_color(self.item.rarity) } else if blue(&r.label) { MOD } else { WHITE };
                 if r.label == "Item Rarity" { p.text(Font::Item, 15.0, x + wa, y + 15.0, c, &r.text); } else { p.text(Font::Bold, 14.0, x + wa, y + 14.6, c, &r.text); }
                 p.hit((x - 8.0, y, wa + wb + 16.0, 20.0), Act::Row(i));
                 self.score(p, r.mult, y);
@@ -341,7 +354,7 @@ impl View {
                 y += 20.0;
                 continue;
             }
-            let c = match r.kind { Kind::Pseudo => 0xFF9A98A8, Kind::Fractured => 0xFFB8A56E, Kind::Crafted => 0xFFCBF1FB, Kind::Enchant => 0xFFC5DAE8, Kind::Rune => 0xFFA9C4E8, Kind::Skill => 0xFFC9C6BC, _ => MOD };
+            let c = match r.kind { Kind::Pseudo => 0xFF9A98A8, Kind::Fractured => FRACTURED, Kind::Crafted => CRAFTED, Kind::Enchant => ENCHANT, Kind::Rune => RUNE, Kind::Skill => 0xFFC9C6BC, _ => MOD };
             let lines = p.wrap(Font::Item, 15.0, 296.0, &r.text);
             let y0 = y;
             for s in &lines {
@@ -359,7 +372,7 @@ impl View {
             if let Some(w) = tag { let x = if r.tier.is_empty() { 19.0 } else { 38.0 }; p.text(Font::Ui, 10.5, x, y0 + 14.0, c, t(l, w)); }
             self.score(p, r.mult, y0);
             p.hit((62.0, y0, 300.0, y - y0), Act::Row(i));
-            if known && r.val.is_some() { self.input_place(p, i, y0); }
+            if known && r.val.is_some() && !crate::rows::coded(r) { self.input_place(p, i, y0); }
         }
         let _ = hidden;
         if !button_done { draw_hidden_button(p, &mut y, total_hidden); }
@@ -369,7 +382,7 @@ impl View {
         }
         // выбор точности
         if self.rows.list.iter().any(|r| r.val.is_some()) && !matches!(self.item.rarity, Rarity::Currency) {
-            y += 4.5; p.sep(y); y += 8.0;
+            y += 4.5; p.sep(W_MAIN / 2.0, y); y += 8.0;
             let ms = self.modes();
             let ws: Vec<f32> = ms.iter().map(|m| p.width(Font::Ui, 14.0, t(l, *m)) + 38.0).collect();
             let mut x = W_MAIN / 2.0 - ws.iter().sum::<f32>() / 2.0 + 8.0;
@@ -670,7 +683,7 @@ impl View {
             p.center(Font::Ui, 13.5, W_MAIN / 2.0, y + 28.0, TXT, &m);
             if self.phase == Phase::Done {
                 if self.can_drop {
-                    let s = t(l, if self.miss == 0 { W::drop_first } else { W::drop_next });
+                    let s = t(l, if self.rows.stolen().is_some() { W::any_stolen } else if self.miss == 0 { W::drop_first } else { W::drop_next });
                     let w = p.width(Font::Bold, 12.5, s) + 24.0;
                     let bx = W_MAIN / 2.0 - w / 2.0;
                     p.rect(bx, y + 35.0, w, 24.0, 0xFF1E1C18); p.frame(bx, y + 35.0, w, 24.0, if self.hover == Act::DropNext { 0xFF9A9684 } else { IEDGE });
@@ -719,24 +732,53 @@ impl View {
     }
 
     /// Карточка чужого лота справа от окна.
+    /// Подсказка лота: та же карточка, что и в основном окне, только без выбора модов.
     fn preview(&self, p: &mut Pen, i: usize, y0: f32) -> f32 {
-        let o = &self.lots[i];
-        let x = W_MAIN + 6.0;
-        let w = W_PREVIEW - 6.0;
-        let c = rarity_color(match o.rarity { 1 => Rarity::Magic, 2 => Rarity::Rare, 3 => Rarity::Unique, _ => Rarity::Normal });
-        let mut rows: Vec<(String, Rgba, String)> = Vec::new();
-        for (k, s, tier) in &o.lines { for (n, q) in p.wrap(Font::Item, 14.0, w - 80.0, s).into_iter().enumerate() { rows.push((q, match k { 0 => 0xFFA5A298, 2 => 0xFFA9C4E8, 3 => 0xFFB9A46E, 4 => 0xFF8FBF6A, 5 => 0xFFB4B4FF, _ => MOD }, if n == 0 { tier.clone() } else { String::new() })); } }
-        let h = 34.0 + if o.name.is_empty() { 0.0 } else { 19.0 } + rows.len() as f32 * 18.0 + 12.0;
-        let y0 = y0.min((self.max_h - h).max(28.0));
-        p.rect(x, y0, w, h, 0xFA0A0A08); p.frame(x, y0, w, h, 0xFF45443D);
-        let mut y = y0 + 21.0;
+        let (o, l) = (&self.lots[i], self.lang);
+        let (x, w) = (W_MAIN + 6.0, W_PREVIEW - 6.0);
         let cx = x + w / 2.0;
-        if !o.name.is_empty() { p.center(Font::Item, 16.0, cx, y, c, &o.name); y += 19.0; }
-        p.center(Font::Item, 16.0, cx, y, c, &o.base); y += 8.0;
-        p.grad((x + 40.0, y, w / 2.0 - 40.0, 1.0), 0x00A0683C, 0xFFA0703E, false); p.grad((cx, y, w / 2.0 - 40.0, 1.0), 0xFFA0703E, 0x00A0683C, false);
-        y += 4.0;
-        for (s, c, tier) in rows { p.center(Font::Item, 14.0, cx, y + 13.5, c, &s); if !tier.is_empty() { p.text(Font::Item, 12.0, x + 7.0, y + 13.5, if tier.starts_with('P') { 0xFFD0605A } else { 0xFF6FA3D0 }, &tier); } y += 18.0; }
-        if o.corrupted { p.center(Font::Item, 13.0, cx, y + 8.0, 0xFFD02020, "Corrupted"); }
+        let rarity = match o.rarity { 1 => Rarity::Magic, 2 => Rarity::Rare, 3 => Rarity::Unique, _ => Rarity::Normal };
+        // раздел, подпись свойства, строка, цвет, тир, пометка
+        let mut rows: Vec<(u8, String, String, Rgba, String, Option<W>)> = Vec::new();
+        if o.ilvl > 0 { rows.push((0, "Item Level: ".into(), o.ilvl.to_string(), WHITE, String::new(), None)); }
+        // приставки раньше суффиксов, как в самой игре
+        let mut lines: Vec<&(u8, String, String)> = o.lines.iter().collect();
+        let section = |k: u8| match k { 0 => 1, 2 | 7 => 2, 6 => 3, _ => 4u8 };
+        lines.sort_by_key(|(k, _, tier)| (section(*k), if section(*k) == 4 { match tier.as_bytes().first() { Some(b'P') => 0, Some(b'S') => 1, _ => 2 } } else { 0 }));
+        for (k, s, tier) in lines {
+            if *k == 0 {
+                if let Some((a, b)) = s.split_once(": ") { rows.push((1, format!("{a}: "), b.into(), if blue(a) { MOD } else { WHITE }, String::new(), None)); }
+                continue;
+            }
+            let (c, tag) = match k { 2 => (ENCHANT, Some(W::ench)), 7 => (RUNE, None), 3 => (FRACTURED, Some(W::frac)), 5 => (CRAFTED, None), _ => (MOD, None) };
+            for (n, q) in p.wrap(Font::Item, 15.0, w - 84.0, s).into_iter().enumerate() { rows.push((section(*k), String::new(), q, c, if n == 0 { tier.clone() } else { String::new() }, tag.filter(|_| n == 0))); }
+        }
+        if o.corrupted { rows.push((5, String::new(), "Corrupted".into(), 0xFFD0605A, String::new(), None)); }
+        let two = !o.name.is_empty();
+        let breaks = rows.windows(2).filter(|r| r[0].0 != r[1].0).count() as f32;
+        let h = if two { 55.0 } else { 38.0 } + 7.0 + rows.len() as f32 * 20.0 + breaks * 11.0 + 9.0;
+        let y0 = y0.min((self.max_h - h).max(28.0));
+        p.rect(x, y0, w, h, BG); p.rect(x, y0, w, h, BODY); p.frame(x, y0, w, h, EDGE);
+        let abyss = o.lines.iter().any(|r| r.0 == 4);
+        let mut y = if two { self.crest(p, (x, y0, w), rarity, abyss, &[(&o.name, None), (&o.base, None)]) } else { self.crest(p, (x, y0, w), rarity, abyss, &[(&o.base, None)]) } + 7.0;
+        let mut last = None;
+        for (n, (sec, label, s, c, tier, tag)) in rows.iter().enumerate() {
+            if last.map_or(false, |k| k != *sec) {
+                y += 4.5; p.sep(cx, y); y += 6.5;
+                if rows[n..].iter().take_while(|r| r.0 == *sec).any(|r| !r.4.is_empty()) { p.text(Font::Item, 10.0, x + 5.0, y - 1.0, 0xFF77766C, "Tiering"); }
+            }
+            last = Some(*sec);
+            if label.is_empty() { p.center(Font::Item, 15.0, cx, y + 15.0, *c, s); } else {
+                let a = p.width(Font::Item, 15.0, label);
+                let s = &p.fit(Font::Bold, 14.0, w - 24.0 - a, s);
+                let b = p.width(Font::Bold, 14.0, s);
+                p.text(Font::Item, 15.0, cx - (a + b) / 2.0, y + 15.0, LBL, label); p.text(Font::Bold, 14.0, cx - (a + b) / 2.0 + a, y + 14.6, *c, s);
+            }
+            let gen = match tier.as_bytes().first() { Some(b'P') => Gen::Prefix, Some(b'S') => Gen::Suffix, _ => Gen::None };
+            if !tier.is_empty() { p.text(Font::Item, 14.0, x + 7.0, y + 15.0, tier_color(gen, rarity == Rarity::Unique), tier); }
+            if let Some(k) = tag { p.text(Font::Ui, 10.5, if tier.is_empty() { x + 7.0 } else { x + 26.0 }, y + 14.0, *c, t(l, *k)); }
+            y += 20.0;
+        }
         y0 + h
     }
 
