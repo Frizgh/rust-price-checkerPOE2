@@ -19,7 +19,7 @@ CONF = os.path.expanduser('~/.config/pricecheck')
 LAST = os.path.join(SNAP, 'metrics.json')
 REPO = release.HOME.split('github.com/')[1]
 # команда gh на этой машине зависает на хранилище паролей рабочего стола: токен лежит в её собственном файле
-ENV = {**os.environ, 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent', 'GH_PROMPT_DISABLED': '1'}
+ENV = {**os.environ, 'PATH': os.path.expanduser('~/.local/bin') + ':/usr/local/bin:/usr/bin:/bin', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent', 'GH_PROMPT_DISABLED': '1'}
 
 
 def say(*a): print(time.strftime('%d.%m %H:%M:%S'), *a, flush=True)
