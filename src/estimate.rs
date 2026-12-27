@@ -180,27 +180,6 @@ impl Group {
     }
 }
 
-/// Насколько похожи две вещи одного вида: 1 - те же моды с теми же числами, 0 - ничего общего.
-/// Моды, которые сильно двигают цену, весят больше, поэтому «то же, но с другим пустяком» остаётся почти единицей.
-pub fn alike(g: &Group, a: &Facts, b: &Facts) -> f32 {
-    let weight = |s: u16| 0.12 + g.stats.iter().position(|x| *x == s).map_or(0.6, |i| g.lin[i].abs().min(3.0));
-    let (mut same, mut all) = (0.0, 0.0);
-    for (s, v) in &a.stats {
-        let (w, u) = (weight(*s), b.stats.iter().find(|x| x.0 == *s).map_or(0.0, |x| x.1));
-        same += w * v.min(u); all += w * v.max(u);
-    }
-    for (s, v) in &b.stats { if !a.stats.iter().any(|x| x.0 == *s) { all += weight(*s) * v; } }
-    // урон и защита целиком: два лука с одинаковыми модами, но разными числами стоят по-разному
-    for (i, w) in [(T_DPS, 3.0), (T_AR, 1.0), (T_EV, 1.0), (T_ES, 1.0), (T_SPIRIT, 1.0)] {
-        let m = a.x[i].max(b.x[i]);
-        if m > 0.0 { same += w * a.x[i].min(b.x[i]) / m; all += w; }
-    }
-    // порченая и чистая, с фрактурным модом и без - вещи с разной ценой при тех же числах
-    for i in [T_CORR, T_FRAC] { if (a.x[i] > 0.0) != (b.x[i] > 0.0) { all += 0.7; } }
-    let k = if a.class == b.class { 1.0 } else { 0.7 };
-    if all > 0.0 { k * same / all } else { 0.0 }
-}
-
 pub fn band(y: f32) -> usize { if y < -7.0 { 0 } else if y < -4.0 { 1 } else if y < -1.5 { 2 } else if y < 1.0 { 3 } else if y < 3.5 { 4 } else { 5 } }
 
 impl Model {
@@ -317,39 +296,106 @@ impl Model {
     }
 }
 
-/// Одна проверка игрока: группа, оценка и настоящая цена (log2), день и сама вещь в числах.
-#[derive(Debug, Clone)]
-pub struct Rec { pub g: u8, pub y: f32, pub real: f32, pub day: u32, pub f: Facts }
+/// Одна проверка игрока: группа, оценка и настоящая цена (log2), день. Цена относится не к вещи целиком, а к набору модов, по которому
+/// искали, поэтому помним именно его: что требовали и насколько сильным оно было.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rec { pub g: u8, /// Вид вещи: лук и арбалет из одной группы, но цены у них свои
+    pub class: u8, pub y: f32, pub real: f32, pub day: u32, /// Условия поиска: мод (номер стата) или свойство (`PROP` + место среди признаков) и его сила
+    pub ask: Vec<(u16, f32)>, /// Искали только такую базу; 0 - любую
+    pub base: u32 }
+const PROP: u16 = 0xFF00;
 /// Поправка по собственным проверкам: насколько трейд расходился с оценкой на таких вещах.
 #[derive(Debug, Default, Clone)]
 pub struct Learned { pub rec: Vec<Rec> }
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Fix { /// На сколько удвоений сдвинуть оценку
-    pub shift: f32, /// Сколько очень похожих вещей за этим стоит и насколько расходились их цены
+    pub shift: f32, /// Сколько поисков по таким же модам за этим стоит и насколько расходились их цены
     pub near: f32, pub spread: f32 }
+
+/// Что из вещи было условием поиска: включённые строки окна в числах оценки. None - среди условий есть такое, которого оценка не знает:
+/// молча забыть его нельзя, иначе цена полного набора досталась бы вещам без него.
+pub fn asked(r: &crate::rows::Rows, f: &Facts) -> Option<Vec<(u16, f32)>> {
+    use crate::rows::{Kind, Q};
+    let mut o: Vec<(u16, f32)> = Vec::new();
+    for x in r.list.iter().filter(|x| x.on && matches!(x.q, Q::Stat(_) | Q::Num(..))) {
+        // уровень, гнёзда, качество и число использований на цену набора модов почти не влияют
+        if matches!(x.label.as_str(), "Item Level" | "Requires Level" | "Rune Sockets" | "Quality" | "Sockets" | "Level") || x.stat == u16::MAX - 10 { continue; }
+        let code = match (x.kind, x.label.as_str()) {
+            (Kind::Prop, l) => match l { "DPS" => PROP | T_DPS as u16, "Physical DPS" => PROP | T_PDPS as u16, "Elemental DPS" => PROP | T_EDPS as u16, "Armour" => PROP | T_AR as u16, "Evasion Rating" => PROP | T_EV as u16, "Energy Shield" => PROP | T_ES as u16, "Spirit" => PROP | T_SPIRIT as u16, _ => return None },
+            (Kind::Pseudo, _) if x.stat >= u16::MAX - 5 && x.stat < u16::MAX => PROP | (T_RES as u16 + (u16::MAX - 1 - x.stat)),
+            (Kind::Explicit | Kind::Fractured | Kind::Desecrated | Kind::Crafted, _) if x.stat < 0x7FFF => x.stat,
+            (Kind::Implicit | Kind::Enchant, _) if x.stat < 0x7FFF => x.stat | 0x8000,
+            _ => return None,
+        };
+        // игрок мог потребовать меньше, чем есть на вещи: цена относится к тому, что просили
+        let part = match (x.min, x.val) { (Some(m), Some(v)) if v > 0.0 && !x.lower => (m / v).clamp(0.0, 1.0), _ => 1.0 };
+        let v = have(f, code) * part;
+        if !(v > 0.0 && v.is_finite()) { return None; }
+        if !o.iter().any(|q| q.0 == code) { o.push((code, v)); }
+    }
+    o.sort_by_key(|q| q.0);
+    if o.is_empty() { None } else { Some(o) }
+}
+fn have(f: &Facts, code: u16) -> f32 { if code >= PROP { f.x.get((code & 0xFF) as usize).copied().unwrap_or(0.0) } else { f.stats.iter().find(|s| s.0 == code).map_or(0.0, |s| s.1) } }
+
+impl Rec {
+    /// Относится ли цена этого поиска к вещи: на ней должны быть все моды, по которым искали. 1 - с теми же числами, меньше - числа другие,
+    /// 0 - какого-то мода нет или он вдвое слабее либо сильнее: это уже другая вещь.
+    pub fn fits(&self, f: &Facts, base: u32, group: Option<&Group>) -> f32 {
+        if self.ask.is_empty() || self.class != f.class || (self.base != 0 && self.base != base) { return 0.0; }
+        let lin = |code: u16| group.and_then(|g| g.stats.iter().position(|s| *s == code).map(|i| g.lin[i].abs().min(3.0)));
+        let (mut same, mut all) = (0.0, 0.0);
+        for (code, v) in &self.ask {
+            let u = have(f, *code);
+            if !(u.is_finite() && v.is_finite() && u > 0.0) { return 0.0; }
+            let r = u.min(*v) / u.max(*v).max(1e-6);
+            if r < 0.5 { return 0.0; }
+            // мод, который сильнее двигает цену, и сравниваем строже
+            let w = 0.2 + if *code >= PROP { 1.5 } else { lin(*code).unwrap_or(0.6) };
+            same += w * r; all += w;
+        }
+        // На вещи есть и другие моды, которые двигают цену, а в том поиске их не требовали: чем больше их вес, тем меньше он о ней говорит.
+        let rest: f32 = f.stats.iter().filter(|s| !self.ask.iter().any(|q| q.0 == s.0)).map(|s| lin(s.0).map_or(0.0, |w| (w - 0.4).max(0.0))).sum();
+        same / all * (all / (all + rest)).sqrt()
+    }
+    /// Один и тот же набор модов, сколько бы раз, с какими бы числами и на каких бы базах его ни искали.
+    fn alike(&self, o: &Rec) -> bool { self.ask.len() == o.ask.len() && self.ask.iter().zip(&o.ask).all(|(a, b)| a.0 == b.0) }
+}
 
 impl Learned {
     pub fn add(&mut self, r: Rec) {
-        // ту же вещь проверили снова: новая цена вместо прежней, а не два свидетельства вместо одного
-        self.rec.retain(|o| o.g != r.g || o.f.class != r.f.class || o.f.x != r.f.x || o.f.stats != r.f.stats);
+        // тот же вопрос с теми же числами задали снова: новая цена вместо прежней, а не два свидетельства вместо одного
+        self.rec.retain(|o| o.g != r.g || o.base != r.base || o.class != r.class || !o.alike(&r) || o.ask.iter().zip(&r.ask).any(|(a, b)| (a.1 - b.1).abs() > 1e-4));
         self.rec.push(r);
         if self.rec.len() > 600 { self.rec.remove(0); }
     }
-    /// Любая проверка того же вида чуть-чуть двигает оценку, а проверка почти такой же вещи - почти целиком.
-    pub fn fix(&self, g: u8, y: f32, day: u32, f: &Facts, group: Option<&Group>) -> Fix {
-        let (mut a, mut w, mut near, mut sum, mut sq) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for r in self.rec.iter().filter(|r| r.g == g) {
+    /// Поиск по модам, которые есть и на этой вещи, двигает оценку почти целиком. Остальные поиски того же вида говорят только об общем уровне
+    /// цен: каждый набор модов - один голос, берём средний из них, и влияет он слабо, пока разных наборов мало.
+    pub fn fix(&self, g: u8, y: f32, day: u32, f: &Facts, base: u32, group: Option<&Group>) -> Fix {
+        // уверенность даёт самый подходящий поиск, а не число повторов: `top` - его вес, `near` - сумма для среднего
+        let (mut near, mut sum, mut sq, mut top) = (0.0f32, 0.0, 0.0, 0.0f32);
+        let mut votes: Vec<(&Rec, f32, f32)> = Vec::new();
+        for r in self.rec.iter().rev().filter(|r| r.g == g) {
             let age = 0.93f32.powi(day.saturating_sub(r.day).min(200) as i32);
-            // одна странная проверка не должна уводить оценку далеко
-            let b = 0.15 * (-(r.y - y).powi(2) / 4.5).exp() * age;
-            a += b * (r.real - r.y).clamp(-3.0, 3.0); w += b;
-            let s = group.map_or(0.0, |g| alike(g, f, &r.f));
-            if s < 0.5 { continue; }
-            let (k, d) = (s.powi(6) * age, (r.real - r.y).clamp(-5.0, 5.0));
-            a += k * d; w += k; near += k; sum += k * d; sq += k * d * d;
+            let s = r.fits(f, base, group);
+            if s > 0.0 {
+                let (k, d) = (s.powi(4) * age, (r.real - r.y).clamp(-5.0, 5.0));
+                near += k; sum += k * d; sq += k * d * d; top = top.max(k);
+            } else if !votes.iter().any(|v| v.0.alike(r)) {
+                // от новых к старым: за набор говорит последняя проверка
+                votes.push((r, (-(r.y - y).powi(2) / 4.5).exp() * age, (r.real - r.y).clamp(-3.0, 3.0)));
+            }
         }
-        let spread = if near > 0.0 { (sq / near - (sum / near).powi(2)).max(0.0).sqrt() } else { 0.0 };
-        Fix { shift: a / (w + 0.45 / (1.0 + 8.0 * near)), near, spread }
+        votes.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let all: f32 = votes.iter().map(|v| v.1).sum();
+        let mut half = all / 2.0;
+        let mid = votes.iter().find(|v| { half -= v.1; half <= 0.0 }).map_or(0.0, |v| v.2);
+        // об уровне цен вообще судим не раньше, чем проверены хотя бы три разных набора
+        let broad = if votes.len() < 3 { 0.0 } else { mid * all / (all + 6.0) };
+        if near <= 0.0 { return Fix { shift: broad, near: 0.0, spread: 0.0 }; }
+        let c = top / (top + 0.15);
+        let shift = c * sum / near + (1.0 - c) * broad;
+        Fix { shift: if shift.is_finite() { shift } else { 0.0 }, near: top, spread: (sq / near - (sum / near).powi(2)).max(0.0).sqrt() }
     }
 }
 

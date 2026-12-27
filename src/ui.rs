@@ -150,8 +150,11 @@ impl Pen<'_> {
         self.hit(r, a);
     }
     /// Сумма с подходящей валютой: дивайны, экзалты или хаосы.
-    fn money(&mut self, v: &View, div: f32, f: Font, s: f32, x: f32, y: f32, c: Rgba) -> f32 {
-        let (n, k) = v.show(div);
+    fn money(&mut self, v: &View, div: f32, f: Font, s: f32, x: f32, y: f32, c: Rgba) -> f32 { self.money_in(v, div, v.unit(div), f, s, x, y, c) }
+    /// То же, но валюта задана: у цен, которые сравнивают между собой, она должна быть одна.
+    #[allow(clippy::too_many_arguments)]
+    fn money_in(&mut self, v: &View, div: f32, k: u8, f: Font, s: f32, x: f32, y: f32, c: Rgba) -> f32 {
+        let n = v.show_in(div, k);
         let w = self.text(f, s, x, y, c, &n);
         let i = s * 1.35;
         if let Some(cv) = &mut self.cv { cv.image(match k { 0 => &self.ic.div, 1 => &self.ic.ex, _ => &self.ic.chaos }, x + w + 4.0, y - s * 0.36 - i / 2.0, i, i); }
@@ -174,21 +177,25 @@ fn tier_color(g: Gen, unique: bool) -> Rgba { if unique { 0xFFB08CC1 } else { ma
 
 impl View {
     /// Число и значок: дешевле дивайна показываем в экзалтах.
-    pub fn show(&self, div: f32) -> (String, u8) { if div < 0.95 && self.ex > 0.0 { (price(div * self.ex), 1) } else { (price(div), 0) } }
+    pub fn show(&self, div: f32) -> (String, u8) { let k = self.unit(div); (self.show_in(div, k), k) }
+    pub fn unit(&self, div: f32) -> u8 { (div < 0.95 && self.ex > 0.0) as u8 }
+    pub fn show_in(&self, div: f32, unit: u8) -> String { price(if unit == 1 { div * self.ex } else { div }) }
     pub fn ago(&self, m: i64) -> String { let l = self.lang; if m < 60 { format!("{} {}", m.max(1), t(l, W::min_ago)) } else if m < 48 * 60 { format!("{} {}", m / 60, t(l, W::h_ago)) } else { format!("{} {}", m / 1440, t(l, W::d_ago)) } }
     pub fn modes(&self) -> &'static [W] { if self.item.rarity == Rarity::Unique { &[W::exact_u, W::broad, W::p80, W::p70] } else { &[W::exact, W::broad] } }
     /// Три цены в ряд: подпись, под ней число; главная посередине и крупнее.
     fn three(&self, p: &mut Pen, y: f32, c: [(W, f32); 3], least: bool) -> f32 {
         let l = self.lang;
+        // все три - в валюте главной цены: «от 300 экзальтов, примерно 1.9 дивайна» сравнить невозможно
+        let k = self.unit(c[1].1);
         for (i, (w, v)) in c.into_iter().enumerate() {
             let (mid, cx) = (i == 1, 12.0 + 400.0 * (i as f32 + 0.5) / 3.0);
             let size = if mid { 21.0 } else { 15.0 };
             p.center(Font::Ui, 11.5, cx, y + 9.0, if mid { 0xFFD5D2C6 } else { DIM }, t(l, w));
             let pre = if !mid { String::new() } else if least { format!("{} ", t(l, W::at_least)) } else { "≈ ".into() };
-            let (n, _) = self.show(v);
+            let n = self.show_in(v, k);
             let x = cx - (p.width(Font::Bold, size, &pre) + p.width(Font::Bold, size, &n) + 4.0 + size * 1.35) / 2.0;
             let a = p.text(Font::Bold, size, x, y + 32.0, WHITE, &pre);
-            p.money(self, v, Font::Bold, size, x + a, y + 32.0, if mid { WHITE } else { 0xFFC9C6BC });
+            p.money_in(self, v, k, Font::Bold, size, x + a, y + 32.0, if mid { WHITE } else { 0xFFC9C6BC });
         }
         for x in [12.0 + 400.0 / 3.0, 12.0 + 800.0 / 3.0] { p.rect(x, y + 2.0, 1.0, 36.0, 0xFF2E2C26); }
         y + 47.0
@@ -421,7 +428,7 @@ impl View {
         let mut y = top;
         p.rect(12.0, top, 400.0, self.est_height, 0xF2171513);
         p.frame(12.0, top, 400.0, self.est_height, EDGE);
-        p.center(Font::Bold, 13.0, W_MAIN / 2.0, y + 19.0, 0xFFF3E7CF, t(l, if self.verdict.is_some() { if self.phase == Phase::Idle { W::by_before } else { W::by_trade } } else if let Some(k) = &self.known { if k.2 > 0 { W::by_common } else { W::by_memory } } else { W::est }));
+        p.center(Font::Bold, 13.0, W_MAIN / 2.0, y + 19.0, 0xFFF3E7CF, t(l, if self.phase == Phase::Busy && self.known.is_none() && self.quote.is_none() { W::on_trade } else if self.verdict.is_some() { if self.phase == Phase::Idle { W::by_before } else { W::by_trade } } else if let Some(k) = &self.known { if k.2 > 0 { W::by_common } else { W::by_memory } } else { W::est }));
         // стрелка на той стороне, где выезжает панель «что влияет на цену»
         if !self.parts().is_empty() {
             let (left, hot) = (self.side < 0, self.hover == Act::EstOpen);
@@ -439,6 +446,11 @@ impl View {
             y = self.trust(p, y, if least { 0 } else { v.conf }, "");
             if v.baits > 0 { note.push((DIM, format!("{} {}", t(l, W::baits), v.baits))); }
             if v.stale { note.push((ORANGE, t(l, W::stale).to_string())); }
+        } else if self.phase == Phase::Busy && self.known.is_none() && self.quote.is_none() {
+            // пока трейд отвечает, прежняя догадка только сбивает: её легко принять за найденную цену
+            p.center(Font::Bold, 19.0, W_MAIN / 2.0, y + 18.0, 0xFFF3E7CF, t(l, W::loading)); y += 30.0;
+            let s = self.guess.as_ref().map_or(String::new(), |g| { let (n, k) = self.show(g.div); format!("{} ≈ {n} {}", t(l, W::was_guess), if k == 0 { "div" } else { "ex" }) });
+            p.center(Font::Ui, 12.0, W_MAIN / 2.0, y + 9.0, DIM, &s); y += 19.0;
         } else if let Some((k, age, people)) = &self.known {
             // такое вы уже искали: настоящая цена вместо догадки, а сколько ей времени - рядом
             y = self.three(p, y, [(W::fast, k.quick), (W::market, k.div), (W::slow, k.hi.max(k.div))], false);

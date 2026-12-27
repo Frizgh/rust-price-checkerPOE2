@@ -224,31 +224,6 @@ fn fit(rows: &[&Row], c: &Cfg, min_seen: usize, seed: u64, pri: &dyn Fn(u16) -> 
     g
 }
 
-/// Опыт: насколько точнее станет оценка, если поправить её по самым похожим вещам. KNN=1 dev train снимок.txt /dev/null
-fn near(name: &str, rows: &[Row], full: &Group, sub: &(dyn Fn(u8) -> Group + Sync)) {
-    let gs: Vec<Group> = (0..5u8).map(|q| sub(q)).collect();
-    let mut v = Vec::new();
-    let res: Vec<f32> = rows.iter().map(|r| { let g = &gs[(r.fold / 2) as usize]; g.vector(&r.f, None, &mut v); r.y - g.predict(&v) }).collect();
-    let med = |mut v: Vec<f32>| { v.sort_by(f32::total_cmp); v[v.len() / 2] };
-    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
-    let base: Vec<f32> = res.iter().map(|r| r.abs()).collect();
-    let mut line = format!("{name:8} {:5} без похожих: ×{:.2} ср {:.3} |", rows.len(), med(base.clone()).exp2(), mean(&base));
-    // похожесть всех пар считаем один раз
-    let n = rows.len();
-    let sim: Vec<Vec<f32>> = std::thread::scope(|s| { let hs: Vec<_> = (0..2).map(|t| s.spawn(move || (0..n).filter(|i| i % 2 == t).map(|i| (0..n).map(|j| if rows[i].fold / 2 == rows[j].fold / 2 { 0.0 } else { pricecheck::estimate::alike(full, &rows[i].f, &rows[j].f) }).collect::<Vec<f32>>()).collect::<Vec<_>>())).collect(); let mut a: Vec<_> = hs.into_iter().map(|h| h.join().unwrap().into_iter()).collect(); (0..n).map(|i| a[i % 2].next().unwrap()).collect() });
-    for (p, lam) in [(3, 2.0), (3, 6.0), (6, 0.5), (6, 1.5), (6, 4.0), (10, 0.3), (10, 1.0), (16, 0.3)] {
-        let e: Vec<f32> = (0..n).map(|i| { let (mut a, mut w) = (0.0, 0.0); for j in 0..n { let k = sim[i][j].powi(p); a += k * res[j].clamp(-4.0, 4.0); w += k; } (res[i] - a / (w + lam)).abs() }).collect();
-        line += &format!(" {p}/{lam}: ×{:.2} {:.3}", med(e.clone()).exp2(), mean(&e));
-    }
-    println!("{line}");
-    // отдельно - вещи, для которых нашлась хотя бы пара очень похожих
-    let close: Vec<usize> = (0..n).filter(|&i| sim[i].iter().filter(|s| **s > 0.8).count() >= 2).collect();
-    if close.len() > 10 {
-        let e = |f: &dyn Fn(usize) -> f32| { let v: Vec<f32> = close.iter().map(|&i| f(i)).collect(); format!("×{:.2} {:.3}", med(v.clone()).exp2(), mean(&v)) };
-        println!("         из них с двумя близкими: {} | без похожих {} | с похожими {}", close.len(), e(&|i| res[i].abs()), e(&|i| { let (mut a, mut w) = (0.0, 0.0); for j in 0..n { let k = sim[i][j].powi(6); a += k * res[j].clamp(-4.0, 4.0); w += k; } (res[i] - a / (w + 0.5)).abs() }));
-    }
-}
-
 pub fn run(src: &str, out: &str) {
     let db = Db::embedded();
     let k = Known::new(&db);
@@ -301,7 +276,6 @@ pub fn run(src: &str, out: &str) {
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let pr: Vec<(f32, f32, f32)> = folds.concat();
-        if std::env::var_os("KNN").is_some() { near(name, rows, &fit(&rows.iter().collect::<Vec<_>>(), &c, seen, 5, &|s| pri(5, s)), &|q| fit(&rows.iter().filter(|r| r.fold / 2 != q).collect::<Vec<_>>(), &c, seen, 11 + q as u64, &|s| pri(q as usize, s))); m.groups.push(Group::default()); continue; }
         // главное - угадать не случайный лот, а цену, которую покажет поиск
         let real: Vec<f32> = pr.iter().filter(|p| p.2 >= 5.0).map(|p| p.1 - p.0).collect();
         if real.len() >= 10 { let mut a: Vec<f32> = real.iter().map(|e| e.abs()).collect(); a.sort_by(f32::total_cmp); let mut s = real.clone(); s.sort_by(f32::total_cmp); println!("{name:8} по {} настоящим поискам: ошибка ×{:.2}, сдвиг ×{:.2}, в пределах ×2 {:.0}%", a.len(), a[a.len() / 2].exp2(), s[s.len() / 2].exp2(), a.iter().filter(|e| **e <= 1.0).count() as f32 / a.len() as f32 * 100.0); }
@@ -331,7 +305,7 @@ pub fn run(src: &str, out: &str) {
         let mean = |v: Vec<f32>| v.iter().sum::<f32>() / v.len() as f32;
         let gain = 1.0 - mean(pr.iter().map(|p| (p.0 - p.1).abs()).collect()) / mean(pr.iter().map(|p| (p.0 - base).abs()).collect());
         println!("         порядок цен угадан на {:.2} (1 - идеально), ошибка меньше, чем вслепую, на {:.0}%", cor, gain * 100.0);
-        if cor < 0.5 || gain < 0.15 { println!("         не лучше угадывания - в программу не попадает"); g = Group::default(); }
+        if cor < 0.55 || gain < 0.15 { println!("         не лучше угадывания - в программу не попадает"); g = Group::default(); }
         m.groups.push(g);
     }
     println!("ошибка {:.4}", mae / tot);

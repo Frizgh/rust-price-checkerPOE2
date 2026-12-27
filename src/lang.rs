@@ -92,6 +92,8 @@ words! {
     by_ninja: "цена poe.ninja", "price from poe.ninja";
     by_model: "без запроса на трейд", "no trade request";
     by_trade: "Цена по лотам трейда", "Price from trade listings";
+    on_trade: "Цена с трейда", "Price from trade";
+    was_guess: "до поиска оценка была", "estimate before the search was";
     by_before: "Цена до смены галочек", "Price before you changed the mods";
     by_memory: "Цена из вашего поиска: такие же моды", "Price from your search: same mods";
     rough: "Грубая прикидка: настоящую цену покажет поиск", "Rough guess: use Search for the real price";

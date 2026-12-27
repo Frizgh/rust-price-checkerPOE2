@@ -52,6 +52,8 @@ if (process.argv[2] === 'serve') {
   for (let i = 0; i < 40; i++) await from('9.9.9.9', i % 2 ? A : 'e'.repeat(15) + (i % 10), check({ k: 500, p: [900, 800, 1000, 2, 0] }));
   await from('8.8.8.8', B, check({ k: 500 }));
   [s, j] = await call('GET', '/v1/price?w=11&k=500'); assert.equal(j.r.length, 2); assert.deepEqual(j.r.map(x => x[3][0]).sort((a, b) => a - b), [10, 900]);
+  // и назавтра, и послезавтра один адрес - тот же один голос
+  { const real = Date.now; for (const d of [1, 2]) { Date.now = () => real() + d * 86400_000; await from('9.9.9.9', ['c', 'f'][d - 1].repeat(16), check({ k: 501, t: now + d * 86400 })); } const r = (await call('GET', '/v1/price?w=11&k=501'))[1].r; Date.now = real; assert.ok(r.length <= 2, 'голосов ' + r.length); env.DB.raw.exec('DELETE FROM asks WHERE k = 501'); }
   // старый ответ не затирает свежий
   await from('8.8.8.8', B, check({ k: 500, t: now - 5000, p: [1, 1, 1, 0, 0] })); assert.ok((await call('GET', '/v1/price?w=11&k=500'))[1].r.some(x => x[3][0] === 10));
   await call('POST', '/v1/forget', { id: B }); await call('POST', '/v1/forget', { id: A }); env.DB.raw.exec('DELETE FROM asks; DELETE FROM raw; DELETE FROM gone');
@@ -72,6 +74,10 @@ if (process.argv[2] === 'serve') {
   assert.equal((await call('POST', '/v1/forget', { id: A }))[0], 200);
   assert.deepEqual((await call('GET', '/v1/price?w=11&k=22'))[1].r.map(x => x[3][0]), [12]); assert.equal((await pull(0)).length, 1);
   { const r = await worker.fetch(new Request('https://x/v1/pull?gone=1', { headers: { authorization: 'Bearer ' + 'k'.repeat(32) } }), { ...env, KEY: 'k'.repeat(32) }); assert.match(await r.text(), /^[0-9a-f]{16}$/); }
+  // стёртый номер не оживает: запоздалая посылка от него не принимается, новый номер - пожалуйста
+  assert.equal((await send(A, check({ k: 40 })))[0], 403); assert.equal((await send('c'.repeat(16), check({ k: 40 })))[0], 200);
+  // просьбами забыть выдуманные номера базу не заполнить
+  { let n = 0; while ((await call('POST', '/v1/forget', { id: (n + 0x1000).toString(16).padStart(16, '0') }, { 'cf-connecting-ip': '3.3.3.' + (n % 7) }))[0] === 200 && n < 5000) n++; assert.ok(n > 400 && n < 5000, 'забыли ' + n); env.DB.raw.exec("DELETE FROM seen; DELETE FROM gone WHERE t > 0"); }
   // номер после удаления не повторяется: выгрузка ничего не пропустит
   { const m = env.DB.raw.prepare('SELECT max(id) m FROM raw').get().m; env.DB.raw.exec('DELETE FROM raw'); await send(B, check({ k: 41 })); assert.ok(env.DB.raw.prepare('SELECT max(id) m FROM raw').get().m > m); }
   // адрес нигде не лежит открыто

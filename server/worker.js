@@ -1,7 +1,7 @@
 // Общая база PriceCheck: принимает проверки тех, кто согласился делиться, и отвечает, за сколько такое уже нашли другие.
 // Cloudflare Worker + D1, бесплатного плана хватает на десятки тысяч проверок в день. Имён, аккаунтов и адресов здесь нет:
 // «кто» - отпечаток случайного номера установки, сам номер знает только программа. Интернет-адрес превращается в отпечаток с солью, которая живёт
-// сутки: по нему считаем лимиты и отличаем разных людей, а восстановить из него адрес после удаления соли уже нельзя.
+// четверо суток, чуть дольше самих цен: по нему считаем лимиты и отличаем разных людей, а восстановить из него адрес после удаления соли уже нельзя.
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS asks (w INTEGER NOT NULL, k INTEGER NOT NULL, who TEXT NOT NULL, src TEXT NOT NULL, t INTEGER NOT NULL, nums TEXT NOT NULL, price TEXT NOT NULL, total INTEGER NOT NULL, PRIMARY KEY (w, k, who)) WITHOUT ROWID;
@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS salt (day INTEGER PRIMARY KEY, v TEXT NOT NULL);
 `;
 
 const DAY = 86400;
+const SALT = 4;             // суток живёт соль: меньше срока цены нельзя, иначе один адрес сошёл бы за нескольких людей
 const MOST = 60_000;      // тело запроса, байт
 const LIST = 25;          // проверок в одном запросе
 const PER_DAY = 2_500_000;   // байт с одного адреса в сутки: это сотни проверок
@@ -55,11 +56,11 @@ export function too_fast(ip, now) {
 }
 
 async function who_is(req, env, now) {
-  const day = Math.floor(now / DAY);
-  let s = await env.DB.prepare('SELECT v FROM salt WHERE day = ?').bind(day).first();
+  const day = Math.floor(now / DAY), age = Math.floor(day / SALT);
+  let s = await env.DB.prepare('SELECT v FROM salt WHERE day = ?').bind(age).first();
   if (!s) {
-    await env.DB.prepare('INSERT OR IGNORE INTO salt (day, v) VALUES (?, ?)').bind(day, hex(crypto.getRandomValues(new Uint8Array(16)))).run();
-    s = await env.DB.prepare('SELECT v FROM salt WHERE day = ?').bind(day).first();
+    await env.DB.prepare('INSERT OR IGNORE INTO salt (day, v) VALUES (?, ?)').bind(age, hex(crypto.getRandomValues(new Uint8Array(16)))).run();
+    s = await env.DB.prepare('SELECT v FROM salt WHERE day = ?').bind(age).first();
   }
   const ip = req.headers.get('cf-connecting-ip') || '';
   return { day, ip: await mark(s.v + ip) };
@@ -73,24 +74,32 @@ async function body(req) {
   try { return JSON.parse(t); } catch { return null; }
 }
 
+/// Дневной бюджет адреса и всей базы. Сначала только смотрим: перебравший лимит ничего больше не пишет.
+async function fits(env, day, ip, size) {
+  const used = (await env.DB.prepare('SELECT ip, n FROM seen WHERE day = ? AND ip IN (?, ?)').bind(day, ip, '*').all()).results;
+  const of = k => used.find(u => u.ip === k)?.n || 0;
+  return of(ip) + size <= PER_DAY && of('*') + size <= ALL_DAY;
+}
+const spend = (env, day, ip, size) => [ip, '*'].map(k => env.DB.prepare('INSERT INTO seen (day, ip, n) VALUES (?1, ?2, ?3) ON CONFLICT (day, ip) DO UPDATE SET n = n + ?3').bind(day, k, size));
+
 async function add(req, env, now) {
   const b = await body(req);
   if (!b || !is_id(b.id) || typeof b.v !== 'string' || !/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(b.v) || !Array.isArray(b.list) || !b.list.length || b.list.length > LIST) return answer({ error: 'bad' }, 400);
   const good = b.list.map(c => read(c, now)).filter(Boolean);
   if (!good.length) return answer({ error: 'bad' }, 400);
   const { day, ip } = await who_is(req, env, now);
-  const size = good.reduce((n, c) => n + 300 + c.nums.length + c.x.length, 0);
-  // сначала только смотрим: перебравший лимит ничего больше не пишет
-  const used = (await env.DB.prepare('SELECT ip, n FROM seen WHERE day = ? AND ip IN (?, ?)').bind(day, ip, '*').all()).results;
-  const of = k => used.find(u => u.ip === k)?.n || 0;
-  if (of(ip) + size > PER_DAY || of('*') + size > ALL_DAY) return answer({ error: 'enough' }, 429, { 'retry-after': '3600' });
+  const size = good.reduce((n, c) => n + 700 + 2 * c.nums.length + c.x.length, 0);
+  if (!await fits(env, day, ip, size)) return answer({ error: 'enough' }, 429, { 'retry-after': '3600' });
   const who = await mark('who' + b.id);
-  const q = [ip, '*'].map(k => env.DB.prepare('INSERT INTO seen (day, ip, n) VALUES (?1, ?2, ?3) ON CONFLICT (day, ip) DO UPDATE SET n = n + ?3').bind(day, k, size));
+  // стёртый номер не оживает: запоздалая посылка после «забудьте меня» сюда не попадёт. То же условие стоит и в самой записи:
+  // просьба забыть могла прийти между проверкой и ею
+  if (await env.DB.prepare('SELECT 1 x FROM gone WHERE who = ?').bind(who).first()) return answer({ error: 'gone' }, 403);
+  const q = spend(env, day, ip, size);
   for (const c of good) {
     // цена по слишком широкому или неполному поиску другим не годится, но для обучения пригодится
     // один человек - один ответ на вопрос, последний: сотней повторов чужие ответы не вытеснить
-    if (c.good) q.push(env.DB.prepare('INSERT INTO asks (w, k, who, src, t, nums, price, total) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (w, k, who) DO UPDATE SET src = ?4, t = ?5, nums = ?6, price = ?7, total = ?8 WHERE ?5 >= t').bind(c.w, c.k, who, ip, c.t, c.nums, c.price, c.total));
-    if (c.x) q.push(env.DB.prepare('INSERT INTO raw (t, who, src, ver, body) VALUES (?, ?, ?, ?, ?)').bind(c.t, who, ip, b.v, JSON.stringify({ n: c.nums, p: c.price, total: c.total, good: c.good ? 1 : 0, x: c.x })));
+    if (c.good) q.push(env.DB.prepare('INSERT INTO asks (w, k, who, src, t, nums, price, total) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE NOT EXISTS (SELECT 1 FROM gone WHERE who = ?3) ON CONFLICT (w, k, who) DO UPDATE SET src = ?4, t = ?5, nums = ?6, price = ?7, total = ?8 WHERE ?5 >= t').bind(c.w, c.k, who, ip, c.t, c.nums, c.price, c.total));
+    if (c.x) q.push(env.DB.prepare('INSERT INTO raw (t, who, src, ver, body) SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (SELECT 1 FROM gone WHERE who = ?2)').bind(c.t, who, ip, b.v, JSON.stringify({ n: c.nums, p: c.price, total: c.total, good: c.good ? 1 : 0, x: c.x })));
   }
   await env.DB.batch(q);
   return answer({ ok: good.length });
@@ -101,19 +110,20 @@ async function add(req, env, now) {
 async function price(url, env, now) {
   const w = +url.searchParams.get('w'), k = +url.searchParams.get('k');
   if (!url.searchParams.get('w') || !url.searchParams.get('k') || !u32(w) || !u32(k)) return answer({ error: 'bad' }, 400);
-  const r = await env.DB.prepare('SELECT t, src, nums, price, total FROM asks WHERE w = ? AND k = ? AND t > ? ORDER BY t DESC LIMIT 200').bind(w, k, now - FRESH).all();
-  const src = new Set();
-  const own = r.results.filter(x => !src.has(x.src) && src.add(x.src)).slice(0, 24);
+  const r = await env.DB.prepare('SELECT max(t) t, src, nums, price, total FROM asks WHERE w = ? AND k = ? AND t > ? GROUP BY src ORDER BY t DESC LIMIT 24').bind(w, k, now - FRESH).all();
   // отпечатки наружу не отдаём, только «первый, второй, третий» внутри одного ответа
-  return answer({ now, r: own.map((x, i) => [x.t, i, JSON.parse(x.nums), JSON.parse(x.price), x.total]) });
+  return answer({ now, r: r.results.map((x, i) => [x.t, i, JSON.parse(x.nums), JSON.parse(x.price), x.total]) });
 }
 
 async function forget(req, env, now) {
   const b = await body(req);
   if (!b || !is_id(b.id)) return answer({ error: 'bad' }, 400);
+  const { day, ip } = await who_is(req, env, now);
+  // выдуманными номерами базу не заполнить: просьба забыть тоже идёт в счёт дневного бюджета
+  if (!await fits(env, day, ip, 5000)) return answer({ error: 'enough' }, 429, { 'retry-after': '3600' });
   const who = await mark('who' + b.id);
   // отпечаток запоминаем, чтобы убрать эти проверки и из уже сделанной выгрузки
-  await env.DB.batch([env.DB.prepare('DELETE FROM asks WHERE who = ?').bind(who), env.DB.prepare('DELETE FROM raw WHERE who = ?').bind(who), env.DB.prepare('INSERT OR REPLACE INTO gone (who, t) VALUES (?, ?)').bind(who, now)]);
+  await env.DB.batch([env.DB.prepare('DELETE FROM asks WHERE who = ?').bind(who), env.DB.prepare('DELETE FROM raw WHERE who = ?').bind(who), env.DB.prepare('INSERT OR REPLACE INTO gone (who, t) VALUES (?, ?)').bind(who, now), ...spend(env, day, ip, 5000)]);
   return answer({ ok: 1 });
 }
 
@@ -137,7 +147,7 @@ export async function sweep(env, now) {
   const day = Math.floor(now / DAY);
   await env.DB.batch([
     env.DB.prepare('DELETE FROM asks WHERE t < ?').bind(now - FRESH), env.DB.prepare('DELETE FROM raw WHERE t < ?').bind(now - KEEP_RAW),
-    env.DB.prepare('DELETE FROM seen WHERE day < ?').bind(day), env.DB.prepare('DELETE FROM salt WHERE day < ?').bind(day),
+    env.DB.prepare('DELETE FROM seen WHERE day < ?').bind(day), env.DB.prepare('DELETE FROM salt WHERE day < ?').bind(Math.floor(day / SALT)),
     env.DB.prepare('DELETE FROM gone WHERE t < ?').bind(now - 60 * DAY),
   ]);
 }

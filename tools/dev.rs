@@ -330,6 +330,7 @@ fn draw(a: &[String]) {
             "noest" => { v.unwrap().est_open = false; }
             "set" => app.open_settings(),
             "hist" => app.open_history(now + 3_700_000),
+            "busy" => { app.act(Act::Search, now); }
             "news" => app.view.as_mut().unwrap().strip = pricecheck::ui::Strip::News,
             "manual" => app.view.as_mut().unwrap().strip = pricecheck::ui::Strip::Manual("1.2.0".into()),
             // закрыли окно и открыли ту же вещь через два часа; «next» - другая вещь из файла NEXT

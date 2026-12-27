@@ -1,7 +1,7 @@
 //! Логика программы без привязки к Windows: предмет, клики, ответы сети, очередь запросов.
 use crate::canvas::{Canvas, Fonts};
 use crate::data::Db;
-use crate::estimate::{facts, group_of, Learned, Look, Model, Rec};
+use crate::estimate::{asked, facts, group_of, Learned, Look, Model, Rec};
 use crate::item::{Fail, Item, Rarity};
 use crate::lang::{t, Lang, W};
 use crate::memory::{self, hash, Memory, Note, Sign, Taste};
@@ -176,11 +176,16 @@ impl App {
         let ids: Vec<u32> = r.list.iter().filter_map(memory::id).map(|i| hash(&i)).collect();
         // ограничение только по базе, уровню или числу использований - ещё не «те же моды»
         let real: Vec<u32> = r.list.iter().filter(|x| !matches!(x.label.as_str(), "Item Level" | "Requires Level" | "Rune Sockets" | "Quality") && x.stat != u16::MAX - 10).filter_map(memory::id).map(|i| hash(&i)).collect();
+        let kind = memory::kind(it, &self.db);
         let mut best: Option<(f32, Rows)> = None;
-        for n in self.memory.fits(&ids, now).filter(|n| n.ask.nums.iter().any(|q| real.contains(&q.id))).take(60) {
+        for n in self.memory.fits(&ids, now).filter(|n| n.ask.nums.iter().any(|q| real.contains(&q.id))).take(200) {
             if best.as_ref().map_or(false, |b| n.price.div <= b.0 * 1.15) { continue; }
             let mut q = r.clone();
             memory::put_back(&mut q, &n.ask, false);
+            // на вещи есть ещё и дорогой мод, а тот поиск был без него: его цена для неё занижена, лучше предложить полный набор
+            // и предложенный автовыбором, и оставленный им в стороне; кроме тех, что игрок на таких вещах снимает сам
+            let dear = |a: &rows::Row| matches!(a.q, Q::Stat(_) | Q::Num(..)) && !a.covered && !a.hidden && (a.on && a.mult > 1.3 || a.mult > 2.5 && memory::key(a, &self.db).map_or(true, |k| self.taste.score(&kind, &k) > -memory::SURE));
+            if r.list.iter().zip(&q.list).any(|(a, b)| !b.on && !(a.alt && a.stat == b.stat && q.list.iter().any(|x| x.on && x.stat == a.stat)) && dear(a)) { continue; }
             if Sign::read(&self.cfg.league, &trade::query(it, &q, &self.db, o, 0)).and_then(|s| n.ask.near(&s)).is_some() { best = Some((n.price.div, q)); }
         }
         best.map(|b| b.1)
@@ -201,14 +206,15 @@ impl App {
         if v.quote.is_none() && gear && !v.craft {
             if let Some(mut g) = self.model.guess(it, &self.db, &self.known) {
                 if let Some(i) = group_of(cat) {
-                    let x = self.learned.fix(i as u8, g.div.log2(), day(now), &facts(it, &self.db, &self.known, &[]), self.model.groups.get(i));
+                    let x = self.learned.fix(i as u8, g.div.log2(), day(now), &facts(it, &self.db, &self.known, &[]), hash(&it.base), self.model.groups.get(i));
                     if x.shift.abs() > 0.05 { let k = x.shift.exp2(); g.div *= k; g.lo *= k; g.hi *= k; v.learned = true; }
-                    // почти такую же вещь уже проверяли: цену знаем куда точнее, чем её угадывает модель
-                    if x.near > 0.5 {
+                    // по этим же модам уже искали: цену знаем куда точнее, чем её угадывает модель
+                    if x.near > 0.1 {
                         let c = x.near / (x.near + 0.4);
                         let e = |m: f32| (m.log2() * (1.0 - c) + c * x.spread.max(0.35)).exp2();
                         (g.lo, g.hi) = (g.div / e(g.div / g.lo), g.div * e(g.hi / g.div));
-                        g.conf = g.conf.max(1); g.rare = false; v.learned = true;
+                        v.learned = true;
+                        if x.near > 0.4 { g.conf = g.conf.max(1); g.rare = false; }
                     }
                 }
                 v.guess = Some(g);
@@ -250,7 +256,12 @@ impl App {
         }
         let mut out = self.pump(now);
         // о новой версии спрашиваем при запуске и дальше раз в шесть часов, тоже только по нажатию клавиши
-        if crate::update::ON && self.cfg.update && now >= self.update_at { self.update_at = now + 6 * 3_600_000; self.ask_forget(); out.push(Cmd::Update(false)); }
+        if now >= self.update_at {
+            self.update_at = now + 6 * 3_600_000;
+            // обещание забыть исполняем и при выключенных обновлениях
+            if !self.cfg.gone.is_empty() { self.ask_forget(); out.extend(self.pump(now)); }
+            if crate::update::ON && self.cfg.update { out.push(Cmd::Update(false)); }
+        }
         out
     }
     /// GitHub не ответил: повторим через полчаса.
@@ -401,7 +412,7 @@ impl App {
                                         let choice: Vec<Choice> = v.rows.list.iter().enumerate().filter(|(i, _)| v.rows.shown(*i)).filter_map(|(i, x)| Some(Choice { key: memory::key(x, &self.db)?, auto: v.offer.get(i).copied().unwrap_or(false), on: x.on })).collect();
                                         let good = !v.loose && v.miss == 0 && !v.widened && !s.partial;
                                         let one = share::check(now / 1000, &ask.league, &s, r, v.total, good, &self.text, &ask.body, &choice, &share::slim(body));
-                                        self.queue.push(Job::Share(share::parcel(&self.cfg.id, &[one]), 0));
+                                        self.send(share::parcel(&self.cfg.id, &[one]));
                                     }
                                 }
                             }
@@ -424,11 +435,11 @@ impl App {
             // не дошло - попробуем ещё дважды вместе со следующими проверками, своя копия всё равно лежит на диске
             Job::Share(b, n) => {
                 if status == 429 || status >= 500 { self.hub_until = now + retry.unwrap_or(600).clamp(60, 7200) * 1000; }
-                if (status == 0 || status == 429 || status >= 500) && n < 2 && self.cfg.share == 1 && self.held.len() < 40 { self.held.push(Job::Share(b, n + 1)); }
+                if (status == 0 || status == 429 || status >= 500) && n < 2 && self.cfg.share == 1 && self.held.len() < 40 && b.contains(&self.cfg.id) { self.held.push(Job::Share(b, n + 1)); }
                 else if status == 200 { let h = std::mem::take(&mut self.held); self.queue.extend(h); }
             }
             // забыли - вычёркиваем номер; не дошло - повторим при следующем запуске или через шесть часов
-            Job::Forget(id) => if status == 200 { self.cfg.gone.retain(|g| *g != id); out.push(Cmd::Save(1)); },
+            Job::Forget(id) => if status == 200 && crate::json::J::parse(body).map_or(false, |j| j.get("ok").num() == Some(1.0)) { self.cfg.gone.retain(|g| *g != id); out.push(Cmd::Save(1)); },
             Job::Ninja(_, g) if g != self.ninja_gen => {} // ответ для прежней лиги
             Job::Ninja(..) => {
                 self.ninja_left = self.ninja_left.saturating_sub(1);
@@ -532,7 +543,11 @@ impl App {
             let Some(ask) = Sign::read(p.league, p.body) else { continue };
             let it = Item::parse(&p.text, &self.db);
             if let Ok(it) = &it {
-                if p.league == self.cfg.league && !p.loose && p.conf > 0 && p.miss == 0 { self.lesson(it, p.div, (p.time / 86_400) as u32); }
+                if p.league == self.cfg.league && !p.loose && p.conf > 0 && p.miss == 0 {
+                    let mut q = rows::build(it, &self.db, &self.known);
+                    memory::put_back(&mut q, &ask, true);
+                    self.lesson(it, &q, p.div, (p.time / 86_400) as u32);
+                }
                 // сборки до утра 27.12.2026 сами выбирали моды иначе: по ним привычек игрока не узнать
                 if picks.is_none() && pick && p.time >= 1_798_358_400 && !it.unidentified { self.guess_choice(it, &ask); }
             }
@@ -555,12 +570,13 @@ impl App {
         }
         if q.base_on != r.base_on { self.taste.add(&kind, "base", q.base_on, 1.0, 0.6); }
     }
-    /// Одна проверка с настоящей ценой: насколько разошлась с ней оценка.
-    fn lesson(&mut self, it: &Item, div: f32, day: u32) {
+    /// Одна проверка с настоящей ценой: насколько разошлась с ней оценка. `r` - какие моды были включены в том поиске.
+    fn lesson(&mut self, it: &Item, r: &Rows, div: f32, day: u32) {
         // заготовки под крафт оцениваются иначе, их цены обычным вещам не указ
         if rows::blank_base(it, &self.db) { return; }
         let (Some(i), Some(g)) = (group_of(it.category(&self.db)), self.model.guess(it, &self.db, &self.known)) else { return };
-        self.learned.add(Rec { g: i as u8, y: g.div.log2(), real: div.max(1e-4).log2(), day, f: facts(it, &self.db, &self.known, &[]) });
+        let Some(ask) = asked(r, &facts(it, &self.db, &self.known, &[])) else { return };
+        self.learned.add(Rec { g: i as u8, class: it.class.unwrap_or(0), y: g.div.log2(), real: div.max(1e-4).log2(), day, ask, base: if r.base_on { hash(&it.base) } else { 0 } });
     }
 
     /// Запоминаем, насколько настоящая цена разошлась с оценкой: следующие похожие вещи оценим точнее.
@@ -568,8 +584,8 @@ impl App {
         let Some(v) = &self.view else { return };
         let Some(r) = v.verdict else { return };
         if r.conf == 0 || v.miss > 0 || v.loose { return; }
-        let it = v.item.clone();
-        self.lesson(&it, r.div, day(now));
+        let (it, q) = (v.item.clone(), v.rows.clone());
+        self.lesson(&it, &q, r.div, day(now));
     }
 
     // ---------- мышь и клавиши
@@ -672,6 +688,8 @@ impl App {
         self.cfg.league = l;
         self.queue.retain(|j| !matches!(j, Job::Ninja(..)) && !j.trade());
         self.fresh = None; self.ninja_gen += 1; self.ninja_try = 0;
+        // поправки набраны на ценах прежней лиги
+        self.learned.rec.clear(); self.common.clear();
     }
 
     /// Фильтры изменили: прошлый поиск, даже если он ещё идёт, к ним не относится.
@@ -703,7 +721,7 @@ impl App {
                 if own.map_or(true, |o| o.1 > 720) && v.phase == Phase::Idle && self.common.need(&s, now) { self.queue.push(Job::Price(s.clone())); }
                 // одиночному ответу, который в десятки раз расходится со своей оценкой, не верим: так выглядит и ошибка, и обман
                 let odd = |p: f32| v.guess.as_ref().map_or(false, |g| !(0.04..=25.0).contains(&(p / g.div.max(1e-6))));
-                let all = self.common.find(&s, now).filter(|c| c.2 >= 2 || !odd(c.0.div)).map(|c| (c.0, (c.1 / 60) as u32, c.2));
+                let all = self.common.find(&s, now).filter(|c| c.2 >= 3 || !odd(c.0.div)).map(|c| (c.0, (c.1 / 60) as u32, c.2));
                 match (own, all) { (Some(o), Some(a)) if o.1 > 720 && a.1 + 180 < o.1 && a.2 >= 2 => Some(a), (Some(o), _) => Some(o), (None, a) => a }
             })
         } else { None };
@@ -734,7 +752,7 @@ impl App {
         if !yes {
             let id = std::mem::take(&mut self.cfg.id);
             // номер держим, пока приёмник не подтвердит, что всё стёр: обещание должно пережить и обрыв связи, и перезапуск
-            if self.cfg.share == 1 && !id.is_empty() { self.cfg.gone.push(id); if self.cfg.gone.len() > 9 { self.cfg.gone.remove(0); } self.ask_forget(); }
+            if self.cfg.share == 1 && !id.is_empty() { self.cfg.gone.push(id); if self.cfg.gone.len() > 1000 { self.cfg.gone.remove(0); } self.ask_forget(); }
             self.cfg.share = 2;
             self.common.clear();
             return vec![Cmd::Save(1)];
@@ -744,6 +762,11 @@ impl App {
         self.cfg.id = format!("{:016x}", self.seed.max(1));
         self.cfg.share = 1;
         vec![Cmd::Save(1), Cmd::Backfill]
+    }
+    /// Посылка в очередь. Приёмник молчит неделями - старые выбрасываем, память не бесконечна.
+    fn send(&mut self, b: String) {
+        while self.queue.iter().filter(|j| matches!(j, Job::Share(..))).count() >= 150 { if let Some(i) = self.queue.iter().position(|j| matches!(j, Job::Share(..))) { self.queue.remove(i); } }
+        self.queue.push(Job::Share(b, 0));
     }
     fn ask_forget(&mut self) {
         if self.cfg.hub.is_empty() { return; }
@@ -774,11 +797,11 @@ impl App {
             let good = !p.loose && p.miss == 0 && !p.wide && !s.partial;
             let one = share::check(p.time, p.league, &s, &p.price(), p.total, good, &p.text, p.body, &[], &lots);
             // посылки держим маленькими: часть провайдеров рвёт длинные передачи
-            if size + one.len() > 12_000 && !pack.is_empty() { self.queue.push(Job::Share(share::parcel(&self.cfg.id, &pack), 0)); pack.clear(); size = 0; }
+            if size + one.len() > 12_000 && !pack.is_empty() { self.send(share::parcel(&self.cfg.id, &pack)); pack.clear(); size = 0; }
             size += one.len(); pack.push(one);
-            if pack.len() == 25 { self.queue.push(Job::Share(share::parcel(&self.cfg.id, &pack), 0)); pack.clear(); size = 0; }
+            if pack.len() == 25 { self.send(share::parcel(&self.cfg.id, &pack)); pack.clear(); size = 0; }
         }
-        if !pack.is_empty() { self.queue.push(Job::Share(share::parcel(&self.cfg.id, &pack), 0)); }
+        if !pack.is_empty() { self.send(share::parcel(&self.cfg.id, &pack)); }
         self.pump(self.clock)
     }
 
@@ -1654,7 +1677,7 @@ mod tests {
         a.on_item(&tablet(24, GOLD), T0 + 7_300_000);
         let v = a.view.as_ref().unwrap();
         let g = v.guess.as_ref().unwrap();
-        assert!(v.known.is_none() && v.learned && g.conf >= 1 && (4.0..12.0).contains(&g.div) && g.hi / g.lo < 5.0, "{} {} {}", g.lo, g.div, g.hi);
+        assert!(v.known.is_none() && v.learned && g.conf >= 1 && (3.0..12.0).contains(&g.div) && g.hi / g.lo < 8.0, "{} {} {}", g.lo, g.div, g.hi);
     }
 
     /// Приложение, которое согласилось делиться.
@@ -1722,7 +1745,11 @@ mod tests {
         let c = a.refresh(T0 + 7_200_000);
         let c: Vec<Cmd> = c.into_iter().chain(a.pump(T0 + 7_200_001)).collect();
         let (id, ..) = http(&c, "/forget").expect("просим ещё раз");
-        let c = a.reply(id, 200, &none, "{}", T0 + 7_200_100);
+        a.reply(id, 200, &none, "<html>не наш ответ</html>", T0 + 7_200_050);
+        assert_eq!(a.cfg.gone, [old.clone()], "страница-заглушка - не подтверждение");
+        a.update_at = 0; let c = a.refresh(T0 + 14_500_000); let c: Vec<Cmd> = c.into_iter().chain(a.pump(T0 + 14_500_001)).collect();
+        let (id, ..) = http(&c, "/forget").unwrap();
+        let c = a.reply(id, 200, &none, r#"{"ok":1}"#, T0 + 14_500_100);
         assert!(a.cfg.gone.is_empty() && c.contains(&Cmd::Save(1)));
         // пока читались старые проверки, игрок передумал - ничего не уходит
         assert!(a.backfill("", vec![]).is_empty() && !a.queue.iter().any(|j| matches!(j, Job::Share(..))));
@@ -1799,6 +1826,46 @@ mod tests {
     }
 
     #[test]
+    fn price_of_one_mod_set_does_not_leak_to_another() {
+        // Жалоба игрока: весь день искал «духи + количество редких монстров» по 9-10 дивайнов, и таблетка с теми же духами,
+        // но с редкостью монстров вместо количества (на рынке 1-2) стала показывать 10.
+        let mut a = app();
+        let other = tablet(20, GOLD).replace("Map has 20% increased number of Rare Monsters", "Map has 18% increased Monster Rarity");
+        a.on_item(&other, T0);
+        let was = a.view.as_ref().unwrap().guess.clone().unwrap().div;
+        a.hide();
+        for i in 0..20u32 {
+            let small = [GOLD, "12% increased Experience gain in Map", "31% increased Quantity of Waystones found in Map"][i as usize % 3];
+            a.on_item(&tablet(26 + i % 9, small).replace("Transcendental", &format!("T{i}")), T0 + i as u64 * 700_000);
+            searched(&mut a, T0 + i as u64 * 700_000, 9.0 + (i % 3) as f32 * 0.5, 81);
+            a.hide();
+        }
+        a.on_item(&other, T0 + 20_000_000);
+        let v = a.view.as_ref().unwrap();
+        let now = v.guess.as_ref().unwrap().div;
+        assert!(v.known.is_none() && now < was * 1.6, "было {was}, стало {now}");
+        a.hide();
+        // а таблетке с теми же двумя модами и другими числами эти поиски помогают
+        a.on_item(&tablet(20, GOLD).replace("Transcendental", "Another"), T0 + 20_000_000);
+        let v = a.view.as_ref().unwrap();
+        assert!(v.known.map_or(v.guess.as_ref().unwrap().div, |k| k.0.div) > 3.0);
+        // много разных наборов, и все дороже оценки, - значит, вырос сам рынок: тогда поднимаем всем, но осторожно
+        let mut l = Learned::default();
+        let f = crate::estimate::Facts::default();
+        for i in 0..12u16 { l.add(Rec { g: 8, class: 0, y: 0.0, real: 1.0, day: 5, ask: vec![(100 + i, 1.0)], base: 0 }); }
+        let s = l.fix(8, 0.0, 5, &f, 0, None);
+        assert!((0.5..0.9).contains(&s.shift) && s.near == 0.0, "{s:?}");
+        // один и тот же набор на разных базах - всё ещё один набор
+        let mut l = Learned::default();
+        for i in 0..12u32 { l.add(Rec { g: 8, class: 0, y: 0.0, real: 3.0, day: 5, ask: vec![(100, 1.0)], base: i + 1 }); }
+        assert_eq!(l.fix(8, 0.0, 5, &f, 0, None).shift, 0.0);
+        // сто повторов не делают догадку увереннее одного поиска с теми же модами
+        let mut f = f; f.stats = vec![(100, 0.7), (200, 1.0)];
+        let one = |n: u32| { let mut l = Learned::default(); for i in 0..n { l.add(Rec { g: 8, class: 0, y: 0.0, real: 3.0, day: 5, ask: vec![(100, 0.8 + i as f32 * 0.001)], base: 0 }); } l.fix(8, 0.0, 5, &f, 0, None) };
+        assert!((one(1).shift - one(100).shift).abs() < 0.35, "{:?} {:?}", one(1), one(100));
+    }
+
+    #[test]
     fn remembered_mods_win_over_the_automatic_choice() {
         let mut a = app();
         let at = |a: &App, t: &str| a.view.as_ref().unwrap().rows.list.iter().position(|r| r.text.contains(t)).unwrap();
@@ -1807,11 +1874,19 @@ mod tests {
         a.on_item(&tablet(33, GOLD), T0);
         for (t, want) in [("Gold", false), ("Rare Monsters", false), ("Azmeri", true), ("Essences", true)] { let i = at(&a, t); if a.view.as_ref().unwrap().rows.list[i].on != want { a.act(Act::Row(i), T0); } }
         searched(&mut a, T0, 4.0, 60);
-        a.taste = Taste::default(); // проверяем саму память, без привычек
         a.hide();
+        // монстров он снял сам - значит, и на следующей они не нужны
         a.on_item(&tablet(12, GOLD), T0 + 60_000);
         assert_eq!(on(&a), [false, false, true, true]);
         assert!((4.0..4.3).contains(&a.view.as_ref().unwrap().known.unwrap().0.div));
+        a.hide();
+        // а без такой привычки дорогой мод терять нельзя: цена набора без него - не цена этой вещи
+        let habits = std::mem::take(&mut a.taste);
+        a.on_item(&tablet(33, GOLD).replace("Transcendental", "Fourth"), T0 + 60_000);
+        assert!(on(&a)[1] && on(&a)[2] && a.view.as_ref().unwrap().known.is_none());
+        a.hide();
+        a.taste = habits;
+        a.on_item(&tablet(12, GOLD), T0 + 60_000);
         // нашёл и более дорогой набор: на вещи есть оба - показываем дорогой
         for t in ["Essences", "Rare Monsters"] { let i = at(&a, t); a.act(Act::Row(i), T0 + 60_000); }
         searched(&mut a, T0 + 120_000, 9.0, 81);

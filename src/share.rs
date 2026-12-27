@@ -29,7 +29,8 @@ pub fn slim(body: &str) -> String {
             // номер лота - только отпечатком: одинаковые узнать можно, найти по нему продавца на сайте - нет
             let id = x.get("id").str().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             o.push_str(&format!("{{\"id\":\"{id:016x}\",\"price\":")); dump(l.get("price"), &mut o);
-            o.push_str(&format!(",\"indexed\":{},\"item\":{{", quote(l.get("indexed").str())));
+            // когда выставлен - только день: по минутам лот легко найти на сайте
+            o.push_str(&format!(",\"indexed\":{},\"item\":{{", quote(l.get("indexed").str().get(..10).unwrap_or(""))));
             let mut first = true;
             for k in ITEM { let v = i.get(k); if v.is_null() { continue; } if !first { o.push(','); } first = false; o.push_str(&quote(k)); o.push(':'); dump(v, &mut o); }
             o.push_str("}}");
