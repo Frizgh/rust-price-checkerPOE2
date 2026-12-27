@@ -308,6 +308,10 @@ pub fn unpack(mut b: &[u8]) -> Vec<(u32, String)> {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Verdict { pub div: f32, pub lo: f32, pub hi: f32, pub conf: u8, pub sellers: u32, pub baits: u32, pub stale: bool, pub quick: f32 }
 
+/// Больше стольких лотов трейд не считает и выдаёт дешёвые не из всех, а из первых попавшихся. Проверено 27.12.2026: карты
+/// с восемью модами трейд показал от 0.17 див, а с условием «не дороже 0.1» нашёл их же ещё десять тысяч по 0.03.
+pub const CAP: u32 = 10_000;
+
 /// Цена по лотам, отсортированным от дешёвых: приманки отбрасываем, опираемся на разных продавцов.
 pub fn verdict(l: &[Lot], total: u32) -> Option<Verdict> {
     let mut seen: Vec<&str> = Vec::new();
@@ -333,7 +337,7 @@ pub fn verdict(l: &[Lot], total: u32) -> Option<Verdict> {
     let stale = k >= 3 && ages[k / 2] > 3 * 1440;
     let tight = hi / lo.max(1e-6);
     let conf = if q.len() >= 6 && tight < 1.8 { 2 } else if q.len() >= 3 && tight < 4.0 { 1 } else { 0 };
-    let _ = total;
+    let conf = if total >= CAP { conf.min(1) } else { conf };
     Some(Verdict { div: mid, lo, hi, conf, sellers: q.len() as u32, baits: b as u32, stale, quick: if stale { lo * 0.85 } else { lo * 0.97 } })
 }
 

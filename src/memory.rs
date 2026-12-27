@@ -137,7 +137,8 @@ impl Memory {
     /// Поиски, под которые вещь подходит целиком: все их моды на ней есть, и числа не хуже. `rows` - номер строки, её число и правда ли,
     /// что меньше - лучше. Вещь стоит не меньше, чем нашлось по любому из таких поисков.
     pub fn met<'a>(&'a self, rows: &'a [(u32, Option<f32>, bool)], now: u64) -> impl Iterator<Item = &'a Note> {
-        self.notes.iter().rev().filter(move |n| n.good && !n.ask.partial && !n.ask.nums.is_empty() && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep && n.ask.nums.iter().all(|q| {
+        // поиск, где лотов больше, чем трейд умеет сравнить, нижней цены не даёт
+        self.notes.iter().rev().filter(move |n| n.good && n.total < crate::trade::CAP && !n.ask.partial && !n.ask.nums.is_empty() && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep && n.ask.nums.iter().all(|q| {
             rows.iter().any(|r| r.0 == q.id && match r.1 {
                 None => q.lo.is_nan() && q.hi.is_nan(),
                 // семь сотых - это округления и «почти тот же ролл»
@@ -149,7 +150,7 @@ impl Memory {
     /// Второе значение - заметно ли слабее были числа.
     pub fn below(&self, ask: &Sign, now: u64) -> Option<(&Note, bool)> {
         let mut best: Option<(f32, &Note)> = None;
-        for n in self.notes.iter().filter(|n| n.good && n.ask.what == ask.what && !n.ask.partial && !ask.partial && n.ask.nums.len() == ask.nums.len() && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep) {
+        for n in self.notes.iter().filter(|n| n.good && n.total < crate::trade::CAP && n.ask.what == ask.what && !n.ask.partial && !ask.partial && n.ask.nums.len() == ask.nums.len() && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep) {
             let mut near = 1.0f32;
             let fits = n.ask.nums.iter().zip(&ask.nums).all(|(q, a)| {
                 if q.id != a.id || q.lo.is_nan() != a.lo.is_nan() || q.hi.is_nan() != a.hi.is_nan() || exact(q.id) && !(same(q.lo, a.lo) && same(q.hi, a.hi)) { return false; }

@@ -65,6 +65,7 @@ words! {
     say_tip: "Скопирует сообщение продавцу: вставьте его в чат игры", "Copies the whisper: paste it into the game chat";
     at_least: "от", "from";
     loose: "Лотов слишком много, цена занижена", "Too many listings, price is too low";
+    capped: "Больше 10 000 лотов, цена неточная", "Over 10,000 listings, price is a guess";
     refine: "Уточнить", "Refine";
     refine_tip: "Включит ещё несколько самых ценных модов и поищет снова: один запрос", "Turns on a few more of the best mods and searches again: one request";
     again_tip: "Обновить: новый запрос на трейд, цены на эту минуту", "Refresh: a new trade request, prices as of right now";

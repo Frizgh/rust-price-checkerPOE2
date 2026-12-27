@@ -2,7 +2,7 @@
 //! Сначала гребневая регрессия по модам, затем деревья с условием «лучше мод - не дешевле вещь».
 use pricecheck::data::{Db, Map};
 use pricecheck::estimate::{band, facts, group_of, rising, Facts, Group, Model, BASE, DENSE, GROUPS, REFS};
-use pricecheck::item::Item;
+use pricecheck::item::{Item, Rarity};
 use pricecheck::rows::Known;
 
 #[derive(Clone)]
@@ -224,6 +224,62 @@ fn fit(rows: &[&Row], c: &Cfg, min_seen: usize, seed: u64, pri: &dyn Fn(u16) -> 
     g
 }
 
+/// Прямая «найдено = a + b * оценка» по настоящим поискам, устойчивая к выбросам. Пока поисков мало, держится исходного мнения `from`:
+/// оно весит как `hold` поисков.
+fn line(v: &[(f32, f32)], from: (f32, f32), hold: f32) -> (f32, f32) {
+    if v.is_empty() { return from; }
+    let m = v.iter().map(|p| p.0).sum::<f32>() / v.len() as f32;
+    let (c0, b0) = (from.0 + from.1 * m, from.1);
+    let (mut c, mut b) = (c0, b0);
+    for _ in 0..30 {
+        let w: Vec<f32> = v.iter().map(|p| 1.0 / (1.0 + ((p.1 - c - b * (p.0 - m)) / 1.5).powi(2)).sqrt()).collect();
+        let s: f32 = w.iter().sum();
+        c = (hold * c0 + v.iter().zip(&w).map(|(p, w)| w * (p.1 - b * (p.0 - m))).sum::<f32>()) / (hold + s);
+        b = ((hold * 4.0 * b0 + v.iter().zip(&w).map(|(p, w)| w * (p.0 - m) * (p.1 - c)).sum::<f32>()) / (hold * 4.0 + v.iter().zip(&w).map(|(p, w)| w * (p.0 - m).powi(2)).sum::<f32>())).clamp(0.6, 2.0);
+    }
+    // программа не примет поправку, которая меняет цену в тысячи раз
+    ((c - b * m).clamp(-8.0, 8.0), b)
+}
+
+/// Сколько своих поисков нужно виду вещей, чтобы наполовину уйти от общей для всех вещей поправки.
+const HOLD: f32 = 3.0;
+
+/// Поправка цены к настоящим поискам. У вещей ошибка общая - продавцы просят больше, чем находится в поиске, поэтому начальное мнение для вида
+/// вещей берём по всем вещам сразу. Таблички искали сами по себе, у них своя прямая.
+fn calibrate(m: &mut Model, real: &[Vec<(f32, f32)>]) {
+    let tab = GROUPS.iter().position(|g| g.0 == "tablet").unwrap();
+    // без поиска номер `skip` из группы `gi`: так проверяем поправку на том, чего она не видела
+    let fit = |gi: usize, skip: Option<usize>| {
+        let own: Vec<(f32, f32)> = real[gi].iter().enumerate().filter(|x| Some(x.0) != skip).map(|x| *x.1).collect();
+        if gi == tab { return line(&own, (0.0, 1.0), 6.0); }
+        let all: Vec<(f32, f32)> = real.iter().enumerate().filter(|x| x.0 != tab).flat_map(|(i, v)| v.iter().enumerate().filter(move |x| i != gi || Some(x.0) != skip).map(|x| *x.1)).collect();
+        line(&own, line(&all, (0.0, 1.0), 2.0), HOLD)
+    };
+    let mid = |mut v: Vec<f32>, q: usize| { v.sort_by(f32::total_cmp); if v.is_empty() { 0.0 } else { v[(v.len() * q / 10).min(v.len() - 1)] } };
+    let (mut gear, mut few): (Vec<(f32, f32)>, Vec<usize>) = (Vec::new(), Vec::new());
+    for gi in 0..GROUPS.len() {
+        if m.groups[gi].count == 0 { continue; }
+        let g = &mut m.groups[gi];
+        g.cal = fit(gi, None);
+        let e: Vec<(f32, f32)> = real[gi].iter().enumerate().map(|(i, p)| { let c = fit(gi, Some(i)); let y = c.0 + c.1 * p.0; (y, y - p.1) }).collect();
+        let n = e.len();
+        if gi != tab { gear.extend(e.iter().zip(&real[gi]).map(|(x, p)| (x.1, p.0 - p.1))); }
+        // разброс цены «от - до» - тоже по поискам: он относится уже к поправленной цене
+        if n >= 8 {
+            let whole = mid(e.iter().map(|x| x.1.abs()).collect(), 7);
+            for b in 0..6 { let v: Vec<f32> = e.iter().filter(|x| band(x.0) == b).map(|x| x.1.abs()).collect(); let k = v.len() as f32; g.err[b] = (mid(v, 7) * k + whole * 6.0) / (k + 6.0); }
+        } else { few.push(gi); }
+        let was: Vec<f32> = real[gi].iter().map(|p| p.0 - p.1).collect();
+        println!("{:8} поправка цены: {:+.2} и ×{:.2} к силе{}", GROUPS[gi].0, g.cal.0, g.cal.1, if n > 0 { format!(", по поискам было ×{:.2} (сдвиг ×{:.2})", mid(was.iter().map(|v| v.abs()).collect(), 5).exp2(), mid(was, 5).exp2()) } else { String::new() });
+        if n >= 5 { println!("{:8} по {n} настоящим поискам: ошибка ×{:.2}, сдвиг ×{:.2}, в пределах ×2 {:.0}%", GROUPS[gi].0, mid(e.iter().map(|x| x.1.abs()).collect(), 5).exp2(), mid(e.iter().map(|x| x.1).collect(), 5).exp2(), e.iter().filter(|x| x.1.abs() <= 1.0).count() as f32 / n as f32 * 100.0); }
+    }
+    // своих поисков у вида мало - разброс берём общий для всех вещей
+    let whole = if gear.len() >= 8 { mid(gear.iter().map(|x| x.0.abs()).collect(), 7) } else { 2.0 };
+    for gi in few { m.groups[gi].err = [whole; 6]; }
+    let mid2 = |f: &dyn Fn(&(f32, f32)) -> f32| mid(gear.iter().map(f).collect(), 5).exp2();
+    println!("вещи без табличек, поисков {}: ошибка была ×{:.2} (сдвиг ×{:.2}), с поправкой ×{:.2} (сдвиг ×{:.2})", gear.len(), mid2(&|x| x.1.abs()), mid2(&|x| x.1), mid2(&|x| x.0.abs()), mid2(&|x| x.0));
+}
+
 pub fn run(src: &str, out: &str) {
     let db = Db::embedded();
     let k = Known::new(&db);
@@ -239,6 +295,8 @@ pub fn run(src: &str, out: &str) {
         if !(0.0005..=600.0).contains(&div) { bad += 1; continue; }
         let Ok(it) = Item::parse(body, &db) else { bad += 1; continue };
         let Some(g) = group_of(it.category(&db)) else { bad += 1; continue };
+        // Учимся только на том, что потом оцениваем: уник за 499 див среди поясов поднял бы цену всем поясам. Условие то же, что в `Model::guess`.
+        if it.unidentified || !(it.rarity == Rarity::Rare || it.rarity == Rarity::Magic && matches!(GROUPS[g].0, "jewel" | "tablet")) { bad += 1; continue; }
         n += 1;
         // одного продавца целиком кладём либо в обучение, либо в проверку
         let fold = (f.get(3).map_or(0, |a| a.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))) % 10) as u8;
@@ -252,6 +310,7 @@ pub fn run(src: &str, out: &str) {
     let pri0 = |s: u16| prior(pr_text.get((s & 0x7FFF) as usize).map_or("", String::as_str), "");
     // общие веса для каждой проверочной части считаем без неё, иначе проверка будет нечестной
     let shared: Vec<Map<u16, f32>> = (0..6u8).map(|q| common(&groups, &|r| q == 5 || r.fold / 2 != q, &pri0)).collect();
+    let mut real: Vec<Vec<(f32, f32)>> = vec![Vec::new(); GROUPS.len()];
     for (gi, rows) in groups.iter_mut().enumerate() {
         let name = GROUPS[gi].0;
         if rows.len() < 35 { println!("{name:8} мало данных: {}", rows.len()); m.groups.push(Group::default()); continue; }
@@ -276,9 +335,8 @@ pub fn run(src: &str, out: &str) {
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let pr: Vec<(f32, f32, f32)> = folds.concat();
-        // главное - угадать не случайный лот, а цену, которую покажет поиск
-        let real: Vec<f32> = pr.iter().filter(|p| p.2 >= 5.0).map(|p| p.1 - p.0).collect();
-        if real.len() >= 10 { let mut a: Vec<f32> = real.iter().map(|e| e.abs()).collect(); a.sort_by(f32::total_cmp); let mut s = real.clone(); s.sort_by(f32::total_cmp); println!("{name:8} по {} настоящим поискам: ошибка ×{:.2}, сдвиг ×{:.2}, в пределах ×2 {:.0}%", a.len(), a[a.len() / 2].exp2(), s[s.len() / 2].exp2(), a.iter().filter(|e| **e <= 1.0).count() as f32 / a.len() as f32 * 100.0); }
+        // главное - угадать не случайный лот, а цену, которую покажет поиск: по этим парам «оценка - найдено» потом поправим цену
+        real[gi] = pr.iter().filter(|p| p.2 >= 5.0).map(|p| (p.1, p.0)).collect();
         let share = |t: f32| pr.iter().filter(|p| (p.0 - p.1).abs() <= t).map(|p| p.2).sum::<f32>() / pr.iter().map(|p| p.2).sum::<f32>();
         let med = |mut v: Vec<f32>| { v.sort_by(f32::total_cmp); if v.is_empty() { 9.0 } else { v[v.len() / 2] } };
         let base = med(pr.iter().map(|p| p.0).collect());
@@ -308,6 +366,7 @@ pub fn run(src: &str, out: &str) {
         if cor < 0.55 || gain < 0.15 { println!("         не лучше угадывания - в программу не попадает"); g = Group::default(); }
         m.groups.push(g);
     }
+    calibrate(&mut m, &real);
     println!("ошибка {:.4}", mae / tot);
     println!("итого: в пределах ×2 {:.0}%, ×4 {:.0}%", ok2 / tot * 100.0, ok4 / tot * 100.0);
     let b = m.write(&db);

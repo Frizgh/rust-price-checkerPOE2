@@ -25,10 +25,11 @@ CLASS = {'weapon.bow': 'Bows', 'weapon.crossbow': 'Crossbows', 'weapon.spear': '
          'weapon.twosword': 'Two Hand Swords', 'weapon.onesword': 'One Hand Swords', 'weapon.dagger': 'Daggers', 'weapon.oneaxe': 'One Hand Axes', 'weapon.twoaxe': 'Two Hand Axes',
          'weapon.claw': 'Claws', 'weapon.flail': 'Flails', 'weapon.trap': 'Traps', 'armour.chest': 'Body Armours', 'armour.helmet': 'Helmets', 'armour.gloves': 'Gloves', 'armour.boots': 'Boots',
          'armour.focus': 'Foci', 'armour.buckler': 'Bucklers', 'armour.quiver': 'Quivers', 'armour.shield': 'Tower Shields', 'accessory.amulet': 'Amulets', 'accessory.ring': 'Rings',
-         'accessory.belt': 'Belts', 'jewel': 'Jewels', 'map.tablet': 'Tablet'}
+         'accessory.belt': 'Belts', 'jewel': 'Jewels', 'map.tablet': 'Tablet', 'map.waystone': 'Waystones'}
 KEEP = ('name', 'typeLine', 'baseType', 'rarity', 'ilvl', 'identified', 'corrupted', 'sanctified', 'fractured', 'desecrated', 'mirrored', 'duplicated', 'properties', 'requirements', 'sockets', 'grantedSkills')
 MODS = ('explicitMods', 'implicitMods', 'fracturedMods', 'desecratedMods', 'craftedMods', 'runeMods', 'enchantMods')
 GAP = 52.0
+CAP = 10000    # больше лотов трейд не считает и показывает дешёвые не из всех: такая цена завышена
 last = [0.0, 0.0]
 
 
@@ -44,6 +45,8 @@ def call(url, body=None):
         except urllib.error.HTTPError as e:
             t = int(e.headers.get('Retry-After') or 60)
             print(time.strftime('%H:%M:%S'), 'код', e.code, 'ждём', t + 20, {k: v for k, v in e.headers.items() if 'limit' in k.lower()}, flush=True)
+            # неверный вопрос повторять незачем; отказ в доступе или сбой - дело временное, но не бесконечное
+            if e.code == 400: return False
             time.sleep(t + 20)
             if e.code not in (429, 502, 503, 504): return None
         except OSError as e:
@@ -189,28 +192,96 @@ def keep_mods(d, mods):
     os.replace(save + '.tmp', save)
 
 
-def bodies(sets):
-    """Строки запросов к трейду для наборов [(база, [(приставка или суффикс, строка мода), ...]), ...]: их составляет сама программа."""
-    say = lambda g, s: '{ %s Modifier "X" (Tier: 1) }\n%s' % ('Prefix' if g == 'P' else 'Suffix', s)
-    texts = [TABLET.format(b, '\n'.join(say(*m) for m in ms)) for b, ms in sets]
+def bodies(texts):
+    """Строки запросов к трейду для вещей: отмечено всё, что в вещи есть. Составляет их сама программа, поэтому ответы подходят к её вопросам."""
     with tempfile.NamedTemporaryFile('w', suffix='.txt', encoding='utf-8') as f:
         f.write(''.join('####\n' + t for t in texts)); f.flush()
         r = subprocess.run([DEV, 'sets', f.name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120).stdout.splitlines()
     r = [l for l in r if not l or l.startswith('{')]
-    return list(zip(texts, r)) if len(r) == len(texts) else [(t, '') for t in texts]
+    return r if len(r) == len(texts) else [''] * len(texts)
 
 
-class Tablets:
-    """Что уже известно о ценах наборов и что спросить следующим."""
+class Seen:
+    """Что уже спрашивали: (база, набор) -> (время, цена или None, сколько лотов). Набор - ((что, число), ...) по порядку."""
 
-    def __init__(self, d, league):
-        self.d, self.mods = d, tablet_mods(d)
-        self.seen = {}    # (база, набор) -> (время, цена или None, сколько лотов)
-        self.file = os.path.join(d, 'floor', f"sets.{re.sub(r'[^A-Za-z0-9]+', '_', league)}.tsv")
+    def __init__(self, d, league, name):
+        self.seen, self.file = {}, os.path.join(d, 'floor', f"{name}.{re.sub(r'[^A-Za-z0-9]+', '_', league)}.tsv")
         if os.path.exists(self.file):
             for l in open(self.file, encoding='utf-8'):
                 f = l.rstrip('\n').split('\t')
-                if len(f) == 5: self.seen[f[1], tuple((k.split('=')[0], None if k.endswith('=') else float(k.split('=')[1])) for k in f[2].split(','))] = (int(f[0]), float(f[3]) if f[3] else None, int(f[4]))
+                try: self.seen[f[1], tuple((k.split('=')[0], None if k.endswith('=') else float(k.split('=')[1])) for k in f[2].split(',') if k)] = (int(f[0]), float(f[3]) if f[3] else None, int(f[4]))
+                except (ValueError, IndexError): pass    # строка, оборванная на полуслове
+
+    def note(self, base, ks, price, total):
+        """Записывает ответ. Цена None - продавцов меньше трёх."""
+        self.seen[base, ks] = (int(time.time()), price, total)
+        with open(self.file, 'a', encoding='utf-8') as o: o.write('\t'.join((str(int(time.time())), base, ','.join(f"{i}={'' if v is None else '%g' % v}" for i, v in ks), '' if price is None else f'{price:.4g}', str(total))) + '\n')
+
+
+class Maps(Seen):
+    """Карты. Цену делают число модов и числа карты, прежде всего Monster Effectiveness: спрашиваем нижнюю цену карт, где числа не хуже
+    заданных. Программа найдёт для карты самый дорогой набор, которому она отвечает."""
+    cat = 'map.waystone'
+    PROPS = {'eff': ('Monster Effectiveness', (13, 26, 31, 41, 45, 57)), 'rare': ('Monster Rarity', (18, 23, 36, 41, 59)), 'iir': ('Item Rarity', (10, 23, 28, 36, 50)),
+             'pack': ('Pack Size', (7, 14, 21, 29)), 'drop': ('Waystone Drop Chance', (100, 120, 135))}
+    # Проверено 27.12.2026 на картах с восемью модами: Effectiveness 45 - 0.64 див, Monster Rarity 41 - 0.13, а вместе 2.4
+    PAIR = {('eff', 'rare'): 7.5, ('eff', 'drop'): 6.2, ('eff', 'iir'): 5, ('eff', 'pack'): 5, ('rare', 'drop'): 5}
+    # тир, число модов (0 - обычная, до шести), испорчена ли; вес
+    KINDS = ((15, 8, 1, 1.0), (15, 0, 1, 0.7), (16, 0, 1, 0.6), (15, 0, 0, 0.5), (15, 7, 1, 0.4))    # карт 16 тира с 8 модами не бывает
+    MODS = ('Monsters have 18% chance to inflict Bleeding on Hit', 'Monsters have 30% chance to Poison on Hit', 'Monsters have 232% increased Critical Hit Chance', '20% more Monster Life',
+            'Area has patches of Shocked Ground', 'Players have 27% less Cooldown Recovery Rate', 'Monsters are Evasive', 'Monsters are Armoured')
+
+    def __init__(self, d, league):
+        super().__init__(d, league, 'maps')
+        # карты, которые проверяли люди: их числа, сведённые к ступеням, - самые нужные вопросы
+        self.want = collections.Counter()
+        for x in shared(os.path.join(d, 'shared.jsonl'), league):
+            if x['cat'] != self.cat or time.time() - x['time'] > 5 * 86400 or '\nRarity: Rare\n' not in x['text']: continue
+            t = re.search(r'\(Tier (\d+)\)', x['text'])
+            n = len(re.findall(r'^\{ (?:Prefix|Suffix) Modifier', x['text'], re.M))
+            ks = []
+            for k, (name, steps) in self.PROPS.items():
+                v = re.search(r'^' + name + r': \+(\d+)%', x['text'], re.M)
+                low = [s for s in steps if v and s <= int(v[1])]
+                if low: ks.append((k, float(low[-1])))
+            if t: self.want[f"{t[1]}/{n if n > 6 else 0}/{int('Corrupted' in x['text'])}", tuple(ks)] += 1
+
+    def plan(self, now):
+        out, kinds = [], {f'{t}/{m}/{c}': w for t, m, c, w in self.KINDS}
+        price = lambda b, ks: (self.seen.get((b, ks)) or (0, None, 0))[1] or 0.0
+        def ask(b, ks, w, keep=60):
+            old = self.seen.get((b, ks))
+            if not old or now - old[0] > keep * HOUR: out.append((w, b, ks))
+        for (b, ks), n in self.want.items():
+            if b in kinds: ask(b, ks, 9 + min(n, 5) / 5, 36)
+        for b, w in kinds.items():
+            ask(b, (), 9 * w)
+            one = [((p, float(v)),) for p, (_, steps) in self.PROPS.items() for v in steps]
+            for ks in one: ask(b, ks, (8 if ks[0][0] == 'eff' else 6) * w)
+            for (x,), (y,) in itertools.combinations(one, 2):
+                if x[0] == y[0]: continue
+                half = max(price(b, (x,)), price(b, (y,)))
+                # Более строгая пара не дороже своих половин - значит, и эта тоже: такую не спрашиваем
+                if any(p is not None and p <= 1.25 * half for (b2, k2), (_, p, _) in self.seen.items() if b2 == b and len(k2) == 2 and k2[0][0] == x[0] and k2[1][0] == y[0] and k2[0][1] >= x[1] and k2[1][1] >= y[1] and k2 != (x, y)): continue
+                ask(b, (x, y), (self.PAIR.get((x[0], y[0]), 4) + (x[1] + y[1]) / 1000) * w)
+        return sorted(out, key=lambda q: -q[0])
+
+    def text(self, base, ks):
+        tier, mods, bad = map(int, base.split('/'))
+        n = mods or 6
+        return (f'Item Class: Waystones\nRarity: Rare\nPair Question\nWaystone (Tier {tier})\n--------\nMonster Level: 79\n' + ''.join(f'{self.PROPS[p][0]}: +{v:g}% (augmented)\n' for p, v in ks)
+                + '--------\nItem Level: 81\n--------\n' + ''.join('{ %s Modifier "X%d" (Tier: 1) }\n%s\n' % ('Prefix' if i % 2 == 0 else 'Suffix', i, m) for i, m in enumerate(self.MODS[:n])) + ('--------\nCorrupted\n' if bad else ''))
+
+    def name(self, base, ks): return f'карта {base} ' + ' '.join(f'{p}{v:g}' for p, v in ks)
+
+
+class Tablets(Seen):
+    """Что уже известно о ценах наборов и что спросить следующим."""
+    cat = 'map.tablet'
+
+    def __init__(self, d, league):
+        super().__init__(d, league, 'sets')
+        self.mods = tablet_mods(d)
         # что нашёл хозяин: по его ценам видно, с каких модов начинать
         self.hint = collections.defaultdict(float)
         for x in shared(os.path.join(d, 'shared.jsonl'), league):
@@ -222,11 +293,6 @@ class Tablets:
             # «2 духа» и «1 дух» - разные моды, а проценты сводим к худшему роллу
             ks = tuple(sorted(((i, v if v is None or v <= 5 else min((w for j, w in self.mods.get(q.get('type'), {}) if j == i and w), default=v)) for i, v in ks), key=str))
             if len(ks) <= 2: self.hint[q.get('type'), ks] = x['price']
-
-    def note(self, base, ks, price, total):
-        """Записывает ответ. Цена None - продавцов меньше трёх."""
-        self.seen[base, ks] = (int(time.time()), price, total)
-        with open(self.file, 'a', encoding='utf-8') as o: o.write('\t'.join((str(int(time.time())), base, ','.join(f"{i}={'' if v is None else '%g' % v}" for i, v in ks), '' if price is None else f'{price:.4g}', str(total))) + '\n')
 
     def price(self, base, ks):
         x = self.seen.get((base, ks))
@@ -266,11 +332,12 @@ class Tablets:
         return sorted(best.values(), key=lambda q: -q[0])
 
     def words(self, base, ks):
-        o = []
         for i, v in ks:
             m = self.mods[base].get((i, v)) or next(x for q, x in self.mods[base].items() if q[0] == i)
-            o.append((m[0], m[1] if v is None or (i, v) in self.mods[base] else NUM.sub('%g' % v, m[1], count=1)))
-        return base, o
+            yield m[0], m[1] if v is None or (i, v) in self.mods[base] else NUM.sub('%g' % v, m[1], count=1)
+
+    def text(self, base, ks): return TABLET.format(base, '\n'.join('{ %s Modifier "X" (Tier: 1) }\n%s' % ('Prefix' if g == 'P' else 'Suffix', s) for g, s in self.words(base, ks)))
+    def name(self, base, ks): return base + ' ' + ' + '.join(s for _, s in self.words(base, ks))
 
 
 def append(path, x):
@@ -284,12 +351,12 @@ def append(path, x):
 
 
 def explore(d):
-    """Без остановки: на каждые два вопроса о табличках - один о вещах других видов."""
+    """Без остановки, по кругу: табличка, карта, табличка, карта, вещь другого вида. Закончились вопросы одного вида - их место занимают остальные."""
     os.makedirs(os.path.join(d, 'floor'), exist_ok=True)
     # папку floor меняет только сборщик, поэтому и старое удаляет он же
     lock = alone(d)
     if not lock: return
-    src, turn, got, rate, tab = os.path.join(d, 'asks.jsonl'), 0, 0.0, {}, None
+    src, turn, got, rate = os.path.join(d, 'asks.jsonl'), 0, 0.0, {}
     while True:
         # курсы, новые моды и подсказки людей обновляем несколько раз в день
         if time.time() - got > 4 * HOUR:
@@ -299,27 +366,33 @@ def explore(d):
             except OSError as e: print('курсы', e, flush=True)
             if not rate: time.sleep(300); continue
             prune(d)
-            got, tab, done = time.time(), Tablets(d, league), {}
+            got, tab, maps, done = time.time(), Tablets(d, league), Maps(d, league), {}
             for x in (x for f in glob.glob(os.path.join(d, 'floor', '*.jsonl*')) for x in lines(f)):
                 if x.get('league', league) == league: done[x['body']] = max(x['time'], done.get(x['body'], 0))
         turn += 1
-        q = None
-        if turn % 3 == 0 and os.path.exists(src):
+        q = who = None
+        if turn % 5 == 0 and os.path.exists(src):
             # `after` - ответ старше этого времени пора обновить; без него вопрос задаём один раз
             x = next((x for x in lines(src) if done.get(x['body'], 0) < x.get('after', 1)), None)
-            if x: q, base = {'cat': x['cat'], 'text': x['text'], 'body': x['body']}, None; done[x['body']] = time.time()
-        plan = tab.plan(time.time())
+            if x: q = {'cat': x['cat'], 'text': x['text'], 'body': x['body']}; done[x['body']] = time.time()
         if not q:
-            if not plan: time.sleep(600); continue
+            for who in (maps, tab) if turn % 5 in (2, 4) else (tab, maps):
+                plan = who.plan(time.time())
+                if plan: break
+            else: time.sleep(600); continue
             _, base, ks = plan[0]
-            t, b = bodies([tab.words(base, ks)])[0]
-            if not b: tab.note(base, ks, None, 0); continue
-            q = {'cat': 'map.tablet', 'text': t, 'body': b}
+            t = who.text(base, ks)
+            try: b = bodies([t])[0]
+            except (OSError, subprocess.SubprocessError) as e: print('вопрос не составился', e, flush=True); time.sleep(300); continue
+            if not b: who.note(base, ks, None, 0); continue
+            q = {'cat': who.cat, 'text': t, 'body': b}
         r = call(f'{API}/search/poe2/{lg}', json.loads(q['body']))
         f = (call(f"{API}/fetch/{','.join(r['result'][:10])}?query={r['id']}&realm=poe2") if r['result'] else {'result': []}) if r else None
         if not f:
-            # трейд такой вопрос не принял: второй раз не задаём
-            if base: tab.note(base, ks, None, 0)
+            # Вопрос трейду не понравился - второй раз не задаём. А если он просто не отвечает, ждём: вопрос ещё пригодится.
+            if r is False:
+                if who: who.note(base, ks, None, 0)
+            else: print(time.strftime('%H:%M:%S'), 'трейд не ответил, пауза', flush=True); time.sleep(600)
             continue
         now, lots = int(time.time()), []
         for x in f['result']:
@@ -329,10 +402,10 @@ def explore(d):
         price = floor_price(lots, rate)
         try:
             append(os.path.join(d, 'floor', q['cat'] + '.jsonl.gz'), {'time': now, 'league': league, **q, 'total': r.get('total'), 'rate': {k: round(v, 7) for k, v in rate.items()}, 'lots': lots})
-            # один-два лота - ещё не цена, перебирать от них тройки незачем
-            if base: tab.note(base, ks, price if len({y['acc'] for y in lots}) >= 3 else None, r.get('total') or 0)
+            # один-два лота - ещё не цена, перебирать от них тройки незачем; больше десяти тысяч - цена завышена
+            if who: who.note(base, ks, price if len({y['acc'] for y in lots}) >= 3 and (r.get('total') or 0) < CAP else None, r.get('total') or 0)
         except OSError as e: print('не записалось', e, flush=True); time.sleep(600); continue
-        print(time.strftime('%H:%M:%S'), q['cat'], 'нашлось', r.get('total'), 'цена', price and round(price, 2), '| в плане', len(plan), '|', base or '', ' + '.join(s for _, s in tab.words(base, ks)[1]) if base else '', flush=True)
+        print(time.strftime('%H:%M:%S'), q['cat'], 'нашлось', r.get('total'), 'цена', price and round(price, 2), f'| в плане {len(plan)} | {who.name(base, ks)}' if who else '', flush=True)
 
 
 def again(d, done, asked):
@@ -525,7 +598,7 @@ def prices(d, out, league, rate, days=8):
     now, all_ = time.time(), []
     for f in glob.glob(os.path.join(d, 'floor', '*.jsonl*')):
         for x in lines(f):
-            if now - x['time'] > days * 86400 or not x['lots'] or x.get('league', league) != league: continue
+            if now - x['time'] > days * 86400 or not x['lots'] or x.get('league', league) != league or (x.get('total') or 0) >= CAP: continue
             r, l = x.get('rate') or rate, []
             for y in x['lots']:
                 k = r.get(y['price'].get('currency'), 0) * (y['price'].get('amount') or 0)
@@ -533,7 +606,7 @@ def prices(d, out, league, rate, days=8):
                 except (ValueError, TypeError): age = 0
                 if k > 0: l.append([round(k, 5), age, y.get('acc') or y['id']])
             all_.append({'league': league, 'time': x['time'], 'total': x.get('total') or 0, 'body': x['body'], 'l': l})
-    all_ += [{'league': league, 'time': x['time'], 'total': x['total'], 'body': x['body'], 'p': x['p']} for x in shared(os.path.join(d, 'shared.jsonl'), league, rate) if x['own'] and now - x['time'] <= days * 86400]
+    all_ += [{'league': league, 'time': x['time'], 'total': x['total'], 'body': x['body'], 'p': x['p']} for x in shared(os.path.join(d, 'shared.jsonl'), league, rate) if x['own'] and now - x['time'] <= days * 86400 and x['total'] < CAP]
     all_.sort(key=lambda x: x['time'])
     with open(out, 'w', encoding='utf-8') as o:
         for x in all_: o.write(json.dumps(x, ensure_ascii=False) + '\n')
@@ -569,6 +642,10 @@ def convert(d, out):
                 q += 1
                 # игрок отметил мало модов, и лотов нашлись сотни: сама вещь может стоить и дороже, такой цене верим меньше
                 w = 2 if 'who' in x and (x.get('total') or 0) > 100 else 5
+                # один-два лота - случайная цена, а не рынок
+                if len({y.get('acc') for y in x['lots']}) < 3: w = min(w, 1.5)
+                # цена завышена; если и такая - копейки, то вещь точно дешёвая, и знать это полезно
+                if (x.get('total') or 0) >= CAP and v > 0.02: w = min(w, 1.5)
                 # вопрос из чужой проверки: лоты нашли сами, а вещи, которую к нему приложили, не верим
                 if x['text']: o.write(f"####\t{v:.6g}\t{x['cat']}\t{x['time']}\tq{q}\t{w}\n{x['text'].strip()}\n")
                 for y in x['lots']:

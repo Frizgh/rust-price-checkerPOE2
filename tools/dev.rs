@@ -205,6 +205,12 @@ fn main() {
             for p in std::fs::read_to_string(&a[1]).unwrap().split("####\n").skip(1) {
                 let Ok(it) = Item::parse(p, &db) else { println!(); continue };
                 let mut r = rows::build(&it, &db, &k);
+                // у карты ищут по числам и числу модов, сами моды в запрос не идут
+                if it.category(&db) == "map.waystone" {
+                    for x in r.list.iter_mut() { if x.kind == Kind::Prop && matches!(x.q, Q::Num("map_filters", _)) { x.on = true; x.min = x.val; } }
+                    println!("{}", trade::query(&it, &r, &db, trade::Opts { status: 0, listed: 0, currency: 0 }, 0));
+                    continue;
+                }
                 let mut n = 0;
                 for x in r.list.iter_mut() { if x.kind == Kind::Explicit && matches!(x.q, Q::Stat(_)) { x.on = true; if x.lower { x.max = x.val; } else { x.min = x.val; } n += 1; } }
                 println!("{}", if n == p.matches("Modifier \"").count() { trade::query(&it, &r, &db, trade::Opts { status: 0, listed: 0, currency: 0 }, 0) } else { String::new() });

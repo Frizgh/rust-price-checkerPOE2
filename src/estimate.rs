@@ -21,9 +21,11 @@ pub const REFS: usize = 7;
 /// Плотные признаки линейной части: урон, защита, суммы, число хороших модов
 pub const DENSE: usize = 9;
 
+const CAL: &[u8] = b"CAL1";
+
 pub fn group_of(cat: &str) -> Option<usize> { GROUPS.iter().position(|g| g.1.contains(&cat)) }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Group {
     /// Опорные значения по классу: дпс, скорость, броня, уклонение, щит, вард, дух
     pub refs: Vec<(u8, [f32; REFS])>,
@@ -43,8 +45,14 @@ pub struct Group {
     /// Самые дорогие вещи снимка (log2): дальше оценка была бы выдумкой
     pub top: f32,
     pub count: u32,
+    /// Поправка оценки к настоящим поискам: цена = a + b * оценка (в удвоениях). Оценка учится на случайных лотах, а их цены - пожелания
+    /// продавцов: дешёвые вещи в поиске находятся в разы дешевле. Выбор модов идёт по прежней оценке, поправляется только цена.
+    pub cal: (f32, f32),
 }
 
+impl Default for Group {
+    fn default() -> Self { Group { refs: Vec::new(), class_bias: Vec::new(), stats: Vec::new(), seen: Vec::new(), lin: Vec::new(), lin0: 0.0, dense: [0.0; DENSE], nodes: Vec::new(), roots: Vec::new(), bias: 0.0, err: [0.0; 6], top: 0.0, count: 0, cal: (0.0, 1.0) } }
+}
 #[derive(Debug, Clone, Default)]
 pub struct Model { pub groups: Vec<Group>, pub day: u32, /// Частоты модов на вещах каждого вида
     pub freq: crate::freq::Freq }
@@ -201,7 +209,8 @@ impl Model {
         if !raw.is_finite() { return None; }
         // за пределами увиденных цен ничего не предсказываем: «не меньше N», а не «2000 дивайнов»
         let over = raw > g.top;
-        let y = raw.min(g.top);
+        let cal = |v: f32| g.cal.0 + g.cal.1 * v;
+        let y = cal(raw.min(g.top));
         let mut ids: Vec<u16> = it.mods.iter().filter(|m| m.gen != Gen::None).map(|m| m.group).collect();
         ids.dedup();
         let parts = ids.iter().map(|&m| { g.vector(&facts(it, db, k, &[m]), None, &mut v); let d = raw - g.predict(&v); (m, if d.is_finite() { d.clamp(-5.0, 5.0).exp2() } else { 1.0 }) }).collect();
@@ -210,7 +219,7 @@ impl Model {
         let e = g.err[band(y)].max(0.4);
         let up = e + few.min(2) as f32 * 0.5;
         let conf = if over || few > 0 || e > 2.0 { 0 } else if e > 1.2 { 1 } else { 2 };
-        Some(Guess { div: y.exp2(), lo: if over { y.exp2() } else { (y - e).exp2() }, hi: (y + up).min(g.top + 1.0).exp2(), conf, rare: few > 0 || over, over, parts })
+        Some(Guess { div: y.exp2(), lo: if over { y.exp2() } else { (y - e).exp2() }, hi: (y + up).min(cal(g.top).max(y) + 1.0).exp2(), conf, rare: few > 0 || over, over, parts })
     }
 
     /// Во сколько раз дешевле была бы вещь без всех этих аффиксов сразу. Перемножать их по отдельности нельзя: урон складывается из всех.
@@ -250,6 +259,9 @@ impl Model {
             n(&mut o, g.roots.len());
             for r in &g.roots { n(&mut o, *r as usize); }
         }
+        // в конце, после всех групп: версии до 1.1.7 читают файл до этого места и поправку просто не замечают
+        o.extend(CAL);
+        for g in &self.groups { f(&mut o, g.cal.0); f(&mut o, g.cal.1); }
         let mut z = (o.len() as u32).to_le_bytes().to_vec();
         z.extend(miniz_oxide::deflate::compress_to_vec(&o, 9));
         z
@@ -291,6 +303,9 @@ impl Model {
                 for q in r as usize..end { let t = g.nodes[q]; if t.0 != 0xFFFF && (q + 1 >= end || r as usize + t.2 as usize >= end || r as usize + t.2 as usize <= q) { return None; } }
             }
             m.groups.push(g);
+        }
+        if take(4) == Some(CAL) {
+            for g in m.groups.iter_mut() { let c = (f!(), f!()); if !(c.0.abs() < 20.0 && (0.3..=3.0).contains(&c.1)) { return None; } g.cal = c; }
         }
         Some(m)
     }

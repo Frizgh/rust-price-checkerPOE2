@@ -241,8 +241,8 @@ pub fn build(it: &Item, db: &Db, k: &Known) -> Rows {
             let good = match id { "map_packsize" | "map_magic_monsters" => 20, "map_bonus" => 100, _ => 40 };
             if v > 0 { let mut x = prop(2, n, v as f32, "%", "map_filters", id); x.text = format!("+{v}%"); x.on = v >= good; r.push(x); }
         }
-        // Число модов: 7 и 8 бывает только после порчи. Проверено 27.12.2026: карты с восемью модами стоят от 0.17 див, с семью от 0.03,
-        // а с теми же числами без этого условия находятся шестимодовые по 0.01.
+        // Число модов: 7 и 8 бывает только после порчи. Проверено 27.12.2026: с теми же Effectiveness 31 и Monster Rarity 41 карта с восемью
+        // модами стоит 0.82 див, с шестью - 0.19; с Effectiveness 45 - 0.64 против 0.30.
         let n = it.count(Gen::Prefix) + it.count(Gen::Suffix);
         if n > 0 { let mut x = blank(Kind::Prop, 2, "Modifiers", n.to_string()); x.val = Some(n as f32); x.min = x.val; x.on = n >= 7; x.q = Q::Stat(vec!["pseudo.pseudo_number_of_affix_mods".into()]); r.push(x); }
     }

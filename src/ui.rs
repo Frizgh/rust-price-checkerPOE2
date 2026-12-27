@@ -645,12 +645,12 @@ impl View {
             let s = t(l, W::refine);
             let w = p.width(Font::Bold, 12.0, s) + 22.0;
             let hot = self.hover == Act::Refine;
-            p.text(Font::Ui, 12.0, 28.0, y + 12.5, 0xFFE0C04A, t(l, W::loose));
+            p.text(Font::Ui, 12.0, 28.0, y + 12.5, 0xFFE0C04A, t(l, if self.total >= crate::trade::CAP { W::capped } else { W::loose }));
             p.rect(412.0 - w, y - 3.0, w, 23.0, if hot { 0xFF2A2822 } else { 0xFF1E1C18 }); p.frame(412.0 - w, y - 3.0, w, 23.0, if hot { 0xFF9A9684 } else { IEDGE });
             p.center(Font::Bold, 12.0, 412.0 - w / 2.0, y + 12.5, if hot { WHITE } else { 0xFFF3E7CF }, s);
             p.hit((412.0 - w, y - 3.0, w, 23.0), Act::Refine);
             y += 26.0;
-        }
+        } else if self.total >= crate::trade::CAP && self.phase == Phase::Done { p.center(Font::Ui, 12.0, W_MAIN / 2.0, y + 8.0, 0xFFE0C04A, t(l, W::capped)); y += 18.0; }
         if self.left <= 4 && self.phase == Phase::Done { p.center(Font::Ui, 12.0, W_MAIN / 2.0, y + 6.0, ORANGE, &format!("{} {}", t(l, W::few_left), self.left)); y += 14.0; }
         let cur = [W::any_cur, W::divs, W::exs, W::chs]; let st = [W::s_now, W::s_both, W::s_online, W::s_any]; let ls = [W::l_any, W::l_1h, W::l_3h, W::l_1d, W::l_3d, W::l_1w, W::l_2w];
         for (i, s) in [cur[self.opts.currency as usize], st[self.opts.status as usize], ls[self.opts.listed as usize]].into_iter().enumerate() { p.drop((12.0 + 136.0 * i as f32, y, 128.0, 32.0), t(l, s), Act::Drop(i as u8), self.hover == Act::Drop(i as u8) || self.menu == Some(i as u8)); }

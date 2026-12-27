@@ -113,4 +113,25 @@ mod tests {
         assert!(t.len() == 50 && t.keep > crate::memory::FRESH && t.iter().zip(s.iter()).all(|(x, y)| x.ask.what == y.ask.what && x.ask.nums[0].lo == y.ask.nums[0].lo && x.price.stale == y.price.stale && x.total == y.total));
         assert!(read(&write(1, &[("model", M), ("freq", F), ("asks", &a[..a.len() / 2])]), &db).unwrap().2.is_empty());
     }
+
+    #[test]
+    fn price_correction_lives_at_the_end_of_the_model() {
+        let db = Db::embedded();
+        // прежний файл поправки не знает: оценка остаётся как была
+        let old = Model::read(include_bytes!("../tests/model/model.bin"), &db).unwrap();
+        assert!(old.groups.iter().all(|g| g.cal == (0.0, 1.0)));
+        let mut new = old.clone();
+        for (i, g) in new.groups.iter_mut().enumerate() { g.cal = (-1.5, 1.0 + i as f32 / 10.0); }
+        let new = Model::read(&new.write(&db), &db).unwrap();
+        assert!(new.groups[2].cal == (-1.5, 1.2) && new.groups.len() == old.groups.len() && new.groups[8].roots.len() == old.groups[8].roots.len());
+        // цена поправлена ровно по прямой, а вклад модов тот же: выбор модов от поправки не зависит
+        let it = crate::item::Item::parse(include_str!("../tests/items/AzmeriTablet.txt"), &db).unwrap();
+        let k = crate::rows::Known::new(&db);
+        let (a, b) = (old.guess(&it, &db, &k).unwrap(), new.guess(&it, &db, &k).unwrap());
+        assert!((b.div.log2() - (-1.5 + 1.8 * a.div.log2())).abs() < 0.01 && a.parts == b.parts && b.lo <= b.div && b.hi >= b.div);
+        // испорченная поправка - испорченный файл
+        let mut bad = old.clone();
+        bad.groups[0].cal = (f32::NAN, 1.0);
+        assert!(Model::read(&bad.write(&db), &db).is_none());
+    }
 }
