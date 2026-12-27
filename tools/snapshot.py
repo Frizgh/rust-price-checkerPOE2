@@ -358,8 +358,8 @@ def explore(d):
     if not lock: return
     src, turn, got, rate = os.path.join(d, 'asks.jsonl'), 0, 0.0, {}
     while True:
-        # курсы, новые моды и подсказки людей обновляем несколько раз в день
-        if time.time() - got > 4 * HOUR:
+        # курсы, новые моды и то, что проверяли люди, обновляем каждый час
+        if time.time() - got > HOUR:
             league = json.load(open(os.path.join(d, 'about.json')))['league']
             lg = urllib.parse.quote(league)
             try: r = rates(league); rate = {'divine': 1.0, 'exalted': 1 / r['exalted'], 'chaos': 1 / r['chaos']}

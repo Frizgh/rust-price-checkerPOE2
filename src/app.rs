@@ -194,7 +194,10 @@ impl App {
         }
         // У карт своей оценки нет, но что делает их цену, известно: без этих чисел прежний поиск говорит о другой, дешёвой карте.
         let map = it.category(&self.db) == "map.waystone";
-        let main = |a: &rows::Row| map && match a.label.as_str() { "Monster Effectiveness" => a.val >= Some(26.0), "Monster Rarity" => a.val >= Some(36.0), "Modifiers" => a.val >= Some(8.0), _ => false };
+        let number = |a: &rows::Row| match a.label.as_str() { "Monster Effectiveness" => a.val >= Some(26.0), "Monster Rarity" => a.val >= Some(36.0), _ => false };
+        // восемь модов решают, когда больше гордиться нечем: у сильных чисел их и так почти всегда восемь
+        let plain = !r.list.iter().any(number);
+        let main = |a: &rows::Row| map && (number(a) || plain && a.label == "Modifiers" && a.val >= Some(8.0));
         // от дорогих к дешёвым; первый, что подошёл и по базе, редкости и настройкам списка, и есть ответ
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (_, n) in all.into_iter().take(120) {
@@ -299,9 +302,9 @@ impl App {
             for i in 0..n { self.queue.push(Job::Ninja(i, self.ninja_gen)); }
         }
         let mut out = self.pump(now);
-        // о новой версии спрашиваем при запуске и дальше раз в шесть часов, тоже только по нажатию клавиши
+        // о новой версии и свежих ценах спрашиваем при запуске и дальше раз в полчаса - так часто и выходит новая база, - тоже только по нажатию клавиши
         if now >= self.update_at {
-            self.update_at = now + 6 * 3_600_000;
+            self.update_at = now + 1_800_000;
             // обещание забыть исполняем и при выключенных обновлениях
             if !self.cfg.gone.is_empty() { self.ask_forget(); out.extend(self.pump(now)); }
             if crate::update::ON && self.cfg.update { out.push(Cmd::Update(false)); }
@@ -483,7 +486,7 @@ impl App {
                 if (status == 0 || status == 429 || status >= 500) && n < 2 && self.cfg.share == 1 && self.held.len() < 40 && b.contains(&self.cfg.id) { self.held.push(Job::Share(b, n + 1)); }
                 else if status == 200 { let h = std::mem::take(&mut self.held); self.queue.extend(h); }
             }
-            // забыли - вычёркиваем номер; не дошло - повторим при следующем запуске или через шесть часов
+            // забыли - вычёркиваем номер; не дошло - повторим при следующем запуске или через полчаса
             Job::Forget(id) => if status == 200 && crate::json::J::parse(body).map_or(false, |j| j.get("ok").num() == Some(1.0)) { self.cfg.gone.retain(|g| *g != id); out.push(Cmd::Save(1)); },
             Job::Ninja(_, g) if g != self.ninja_gen => {} // ответ для прежней лиги
             Job::Ninja(..) => {
@@ -765,7 +768,9 @@ impl App {
         if let Some(s) = &ask { if self.cfg.share == 1 && !self.cfg.hub.is_empty() && idle && known.as_ref().map_or(true, |k| k.people != 0 || k.weaker || k.age > 720) && self.common.need(s, now) { self.queue.push(Job::Price(s.clone())); } }
         let Some(v) = self.view.as_mut() else { return };
         // набор модов тот же, но на вещи есть и другие ценные, которых в нём нет: тогда это цена «от»
-        v.least = known.as_ref().map_or(false, |k| k.weaker || rows::refine(&mut v.rows.clone(), &v.item, &self.db, look(&self.model, &self.taste, &self.others, &v.item, &self.db), k.total));
+        // у карты с восемью модами - тоже, если искали без их числа
+        let short = v.item.category(&self.db) == "map.waystone" && v.rows.list.iter().any(|x| x.label == "Modifiers" && !x.on && x.val >= Some(8.0));
+        v.least = known.as_ref().map_or(false, |k| k.weaker || short || rows::refine(&mut v.rows.clone(), &v.item, &self.db, look(&self.model, &self.taste, &self.others, &v.item, &self.db), k.total));
         v.known = known.map(|k| (k.price, k.age, k.people));
         // галочки поменяли: цена на экране относится к прежним. Для новых уже есть своя - показываем её
         if v.phase == Phase::Idle && v.known.is_some() { v.verdict = None; v.verdict_age = None; }
@@ -1916,6 +1921,17 @@ mod tests {
         c.on_item(&better("Table", "Monster Effectiveness: +31%", "Monster Rarity: +19%"), T0 + 90_000);
         let v = c.view.as_ref().unwrap();
         assert!(v.known.map_or(false, |k| k.2 == TABLE) && v.least && v.rows.list[at(&c, "Modifiers")].on);
+        // Поиск прежней версии, ещё без числа модов: сильной карте с теми же числами он годится как нижняя цена, а обычной - нет.
+        let old: Vec<Note> = a.memory.iter().map(|n| { let mut n = n.clone(); n.ask.flags.clear(); n.ask.nums.retain(|q| q.id != hash("pseudo.pseudo_number_of_affix_mods")); n }).collect();
+        let mut d = app();
+        d.table.keep = 8 * 86_400;
+        d.table.fill(old.clone());
+        d.on_item(&better("Older", "Monster Effectiveness: +26%", "Monster Rarity: +19%"), T0 + 92_000);
+        assert!(d.view.as_ref().unwrap().known.is_some() && d.view.as_ref().unwrap().least);
+        d.table.fill(old.into_iter().map(|mut n| { n.ask.nums.retain(|q| q.id != hash("map_filters.map_magic_monsters")); n }).collect());
+        d.hide();
+        d.on_item(&better("Weak", "Monster Effectiveness: +15%", "Monster Rarity: +19%"), T0 + 93_000);
+        assert!(d.view.as_ref().unwrap().known.is_none());
         // а карта, у которой решающие числа намного лучше или есть ещё одно, которого в поиске не было, стоит других денег
         for t in [better("Strong", "Monster Effectiveness: +45%", "Monster Rarity: +19%"), better("Both", "Monster Effectiveness: +26%", "Monster Rarity: +41%")] {
             c.hide();
@@ -1931,6 +1947,14 @@ mod tests {
         a.hide(); a.taste = Taste::default();
         a.on_item(&six, T0 + 120_000);
         assert!(a.view.as_ref().unwrap().known.is_none());
+    }
+
+    #[test]
+    fn fresh_prices_are_asked_every_half_hour() {
+        let mut a = app();
+        a.update_at = 0;
+        let mut asked = |min: u64| a.on_item(&tablet(29, GOLD), T0 + min * 60_000).iter().filter(|c| matches!(c, Cmd::Update(false))).count();
+        assert_eq!([asked(0), asked(1), asked(29), asked(31), asked(32), asked(62)], [1, 0, 0, 1, 0, 1]);
     }
 
     #[test]

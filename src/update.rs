@@ -9,7 +9,7 @@ pub const HOME: &str = "https://github.com/Frizgh/rust-price-checkerPOE2";
 /// Сводка последнего выпуска: какая версия, где файл, его размер и отпечаток.
 pub const FEED: &str = "https://github.com/Frizgh/rust-price-checkerPOE2/releases/latest/download/feed.txt";
 /// Что изменилось в этой версии: показываем один раз после обновления.
-pub const NEWS: [&str; 2] = ["Цена из общей базы теперь видна сразу и на картах, и на любых табличках", "Prices from the shared base now show up at once on waystones and tablets"];
+pub const NEWS: [&str; 2] = ["Свежие цены из общей базы приходят каждые полчаса, а не раз в сутки", "Fresh prices from the shared base arrive every half hour, not once a day"];
 /// Открытая часть ключа: точка P-256, X и Y.
 pub const KEY: [u8; 64] = [
     0x09, 0x99, 0xfe, 0x52, 0xaf, 0xc2, 0x17, 0xa6, 0x93, 0xce, 0xde, 0xa9, 0x4a, 0x5d, 0x83, 0x84,

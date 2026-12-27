@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Раз в день: забирает новое из общей базы, переучивает оценку и рассылает её людям без выпуска новой версии программы.
+"""Каждые полчаса: забирает новое из общей базы, собирает таблицу найденных цен и рассылает её людям без выпуска новой версии программы.
+Сама оценка переучивается раз в шесть часов: чаще примерные цены прыгали бы без пользы.
 
   daily.py        всё по порядку
   daily.py dry    то же, но ничего не публиковать
 
-Новая оценка уходит людям, только если на настоящих поисках она не хуже прежней. Журнал: snapshot/daily.log.
+Новая оценка уходит людям, только если на настоящих поисках она не хуже прежней; найденные цены уходят в любом случае. Журнал: snapshot/daily.log.
 Готовый `dev` (Linux) лежит в ~/.local/share/pricecheck: для ежедневной работы ни Rust, ни zig не нужны.
 """
-import collections, fcntl, glob, json, os, random, re, subprocess, sys, tempfile, time, urllib.request
+import collections, fcntl, glob, hashlib, json, os, random, re, shutil, subprocess, sys, tempfile, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
@@ -16,7 +17,10 @@ import release, snapshot
 SNAP = os.path.join(ROOT, 'snapshot')
 DEV = os.path.expanduser('~/.local/share/pricecheck/dev')
 CONF = os.path.expanduser('~/.config/pricecheck')
-LAST = os.path.join(SNAP, 'metrics.json')
+GOOD = os.path.join(SNAP, 'good')          # оценка, которая сейчас у людей: model.bin, freq.bin
+LAST = os.path.join(SNAP, 'metrics.json')  # её ошибки на настоящих поисках
+SAME = os.path.join(SNAP, 'base.same')     # отпечаток того, что разослали в прошлый раз
+TRAIN = 6 * 3600
 SENT = os.path.join(SNAP, 'base.last')
 REPO = release.HOME.split('github.com/')[1]
 # команда gh на этой машине зависает на хранилище паролей рабочего стола: токен лежит в её собственном файле
@@ -48,13 +52,54 @@ def main(dry):
     lock = open(os.path.join(SNAP, 'daily.lock'), 'w')
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError: say('пересчёт уже идёт'); return
-    try: learn(dry)
+    log = os.path.join(SNAP, 'daily.log')
+    if os.path.exists(log) and os.path.getsize(log) > 2_000_000: os.replace(log, log + '.old')
+    try: spread(dry)
     finally:
-        # вопросы сборщику нужны и тогда, когда новая оценка не подошла
+        # вопросы сборщику нужны и тогда, когда разослать не удалось
         if not dry: more()
 
 
 def learn(dry):
+    """Переучивает оценку. Возвращает папку с model.bin и freq.bin: новой, если она не хуже прежней, иначе прежней."""
+    have = all(os.path.exists(os.path.join(GOOD, n)) for n in ('model.bin', 'freq.bin'))
+    if have and not dry and time.time() - os.path.getmtime(os.path.join(GOOD, 'model.bin')) < TRAIN: return GOOD
+    new = GOOD + '.new'
+    shutil.rmtree(new, ignore_errors=True); os.makedirs(new)
+    p = lambda n: os.path.join(new, n)
+    say(run(sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'text', SNAP, p('train.txt')).strip())
+    out = run(DEV, 'train', p('train.txt'), p('model.bin'))
+    real = {m[1]: (int(m[2]), float(m[3]), float(m[4])) for m in re.finditer(r'^(\w+) +по (\d+) настоящим поискам: ошибка ×([\d.]+), сдвиг ×([\d.]+)', out, re.M)}
+    for k, v in real.items(): say(f'{k}: поисков {v[0]}, ошибка ×{v[1]}, сдвиг ×{v[2]}')
+    # частоты модов - только по случайным лотам: в поисках моды выбраны нарочно
+    with open(p('train.txt'), encoding='utf-8') as f, open(p('plain.txt'), 'w', encoding='utf-8') as o: o.writelines('####\t' + x for x in f.read().split('####\t')[1:] if x.split('\n', 1)[0].count('\t') == 3)
+    run(DEV, 'freq', p('plain.txt'), p('freq.bin'))
+    for n in ('train.txt', 'plain.txt'): os.remove(p(n))
+    old = json.load(open(LAST)) if os.path.exists(LAST) else {}
+    # хуже - это заметно выросла ошибка, поехал уровень цен или вид вещей, который раньше оценивали, пропал из отчёта
+    worse = [k for k, v in old.items() if v[0] >= 20 and (k not in real or real[k][1] > v[1] * 1.25)] + [k for k, v in real.items() if v[0] >= 20 and not 0.55 <= v[2] <= 1.8]
+    if not real: worse = ['нет ни одного настоящего поиска']
+    born = os.path.join(GOOD, 'born')
+    age = time.time() - os.path.getmtime(born) if os.path.exists(born) else 0
+    # прежняя оценка трёхдневной давности хуже новой в любом случае: рынок ушёл
+    if worse and have and (age < 3 * 86400 or not real):
+        say('новая оценка хуже:', ', '.join(sorted(set(worse))), '- остаётся прежняя')
+        if not dry:
+            # следующая попытка - через те же шесть часов, и требования чуть мягче: удачная случайность не должна закрыть дорогу навсегда
+            os.utime(os.path.join(GOOD, 'model.bin'))
+            with open(LAST, 'w') as f: json.dump({k: [v[0], v[1] * (1.05 if k in worse else 1), v[2]] for k, v in old.items()}, f)
+        return GOOD
+    if dry: return new
+    open(p('born'), 'w').close()
+    shutil.rmtree(GOOD, ignore_errors=True); os.rename(new, GOOD)
+    # сравниваем всегда с лучшей ошибкой за последнее время: иначе оценка портилась бы понемногу, каждый раз «почти не хуже»
+    best = {k: [v[0], min(v[1], old[k][1] * 1.05) if not worse and k in old and old[k][0] >= 20 else v[1], v[2]] for k, v in real.items()}
+    with open(LAST, 'w') as f: json.dump(best, f)
+    return GOOD
+
+
+def spread(dry):
+    """Собирает базу и рассылает, если в ней есть что-то новое."""
     checks = os.path.join(SNAP, 'shared.jsonl')
     if os.path.exists(os.path.join(CONF, 'hub.url')): say('общая база:', run(sys.executable, os.path.join(ROOT, 'server/deploy.py'), 'pull', checks).strip())
     # чужие проверки дольше двух недель не держим: так обещано в README
@@ -63,37 +108,36 @@ def learn(dry):
             os.chmod(checks + '.tmp', 0o600)
             o.writelines(l for l in f if time.time() - json.loads(l)['t'] < 14 * 86400)
         os.replace(checks + '.tmp', checks)
+    try: good = learn(dry)
+    except (Exception, SystemExit) as e:
+        # сорвалось обучение - найденные цены всё равно разошлём
+        say('обучение не удалось:', e)
+        if not os.path.exists(os.path.join(GOOD, 'freq.bin')): raise
+        good = GOOD
     with tempfile.TemporaryDirectory(dir=SNAP) as t:
         p = lambda n: os.path.join(t, n)
-        say(run(sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'text', SNAP, p('train.txt')).strip())
-        out = run(DEV, 'train', p('train.txt'), p('model.bin'))
-        real = {m[1]: (int(m[2]), float(m[3]), float(m[4])) for m in re.finditer(r'^(\w+) +по (\d+) настоящим поискам: ошибка ×([\d.]+), сдвиг ×([\d.]+)', out, re.M)}
-        for k, v in real.items(): say(f'{k}: поисков {v[0]}, ошибка ×{v[1]}, сдвиг ×{v[2]}')
-        # частоты модов - только по случайным лотам: в поисках моды выбраны нарочно
-        with open(p('train.txt'), encoding='utf-8') as f, open(p('plain.txt'), 'w', encoding='utf-8') as o: o.writelines('####\t' + x for x in f.read().split('####\t')[1:] if x.split('\n', 1)[0].count('\t') == 3)
-        run(DEV, 'freq', p('plain.txt'), p('freq.bin'))
         # привычки людей: вид вещи узнаёт сама программа разбора
         with open(p('checks.jsonl'), 'w', encoding='utf-8') as o:
-            for x in snapshot.shared(os.path.join(SNAP, 'shared.jsonl')): o.write(json.dumps({'who': x['src'], 'text': x['text'], 'rows': x['rows']}, ensure_ascii=False) + '\n')
+            for x in snapshot.shared(checks): o.write(json.dumps({'who': x['src'], 'text': x['text'], 'rows': x['rows']}, ensure_ascii=False) + '\n')
         run(DEV, 'kinds', p('checks.jsonl'), p('kinds.json'))
         with open(p('picks.txt'), 'w', encoding='utf-8') as o: o.write(habits(p('kinds.json')))
+        # цены наборов модов, которые уже нашли: сборщик и доверенные
+        league = json.load(open(os.path.join(SNAP, 'about.json')))['league']
+        r = snapshot.rates(league)
+        k = snapshot.prices(SNAP, p('asks.jsonl'), league, {'divine': 1.0, 'exalted': 1 / r['exalted'], 'chaos': 1 / r['chaos']})
+        same = hashlib.sha256()
+        for f in (os.path.join(good, 'model.bin'), os.path.join(good, 'freq.bin'), p('picks.txt')): same.update(open(f, 'rb').read())
+        # курсы валют меняются каждую минуту: новым считаем новый поиск, а не новый пересчёт старых
+        for x in snapshot.lines(p('asks.jsonl')): same.update(f"{x['time']}{x['body']}".encode())
+        if not dry and os.path.exists(SAME) and open(SAME).read() == same.hexdigest(): say('нового нет'); return
         # номер растёт всегда, даже если пересчитать дважды за час: файл с прежним номером люди второй раз не скачают
         n = max(int(time.time() // 3600), last_base() + 1)
         base = p(f'base-{n}.bin')
-        # цены наборов модов, которые уже нашли: сборщик, хозяин и люди, если двое сошлись
-        league = json.load(open(os.path.join(SNAP, 'about.json')))['league']
-        r = snapshot.rates(league)
-        say('поисков в таблицу:', snapshot.prices(SNAP, p('asks.jsonl'), league, {'divine': 1.0, 'exalted': 1 / r['exalted'], 'chaos': 1 / r['chaos']}))
-        run(DEV, 'base', base, str(n), p('model.bin'), p('freq.bin'), p('picks.txt'), p('asks.jsonl'))
-        say(run(DEV, 'base?', base, os.path.join(ROOT, 'tests/items')).strip().splitlines()[-1])
-        old = json.load(open(LAST)) if os.path.exists(LAST) else {}
-        # хуже - это заметно выросла ошибка, поехал уровень цен или вид вещей, который раньше оценивали, пропал из отчёта
-        worse = [k for k, v in old.items() if v[0] >= 20 and (k not in real or real[k][1] > v[1] * 1.25)] + [k for k, v in real.items() if v[0] >= 20 and not 0.55 <= v[2] <= 1.8]
-        if not real: worse = ['нет ни одного настоящего поиска']
-        if worse: say('стало хуже:', ', '.join(sorted(set(worse))), '- людям не отправляю'); return
-        if dry: say('проба: ничего не публикую'); return
+        run(DEV, 'base', base, str(n), os.path.join(good, 'model.bin'), os.path.join(good, 'freq.bin'), p('picks.txt'), p('asks.jsonl'))
+        say(f'поисков {k},', run(DEV, 'base?', base, os.path.join(ROOT, 'tests/items')).strip().splitlines()[-1])
+        if dry: say('проба: ничего не публикую'); shutil.rmtree(GOOD + '.new', ignore_errors=True); return
         publish(n, base)
-        with open(LAST, 'w') as f: json.dump(real, f)
+        with open(SAME, 'w') as f: f.write(same.hexdigest())
 
 
 def current():
