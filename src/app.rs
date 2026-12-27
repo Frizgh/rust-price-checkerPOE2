@@ -67,12 +67,18 @@ pub struct App {
     pub extra: Vec<(String, String)>, stats_try: u64, /// Вопрос, ответ на который сейчас в списке лотов
     asked: Option<Ask>, /// Что игрок уже искал и какие моды выбирает
     pub memory: Memory, pub taste: Taste, /// Выбор остальных из общей базы; номер скачанной базы цен, 0 - работает вшитая
-    others: Taste, pub base: u32, clock: u64, /// Когда снова спросить GitHub о новой версии; что показать внизу окна
+    others: Taste, pub base: u32, /// Цены наборов модов из базы: их нашли сборщик и хозяин программы
+    pub table: Memory, clock: u64, /// Когда снова спросить GitHub о новой версии; что показать внизу окна
     update_at: u64, pub strip: Strip, /// Цены от других; случайное число от Windows для номера установки
     common: Common, pub seed: u64, /// Проверки, которые не дошли до общей базы: пойдут следом за первой удачной
     held: Vec<Job>, /// До какого времени приёмник просил подождать
     hub_until: u64,
 }
+
+/// Вместо числа людей: цена из таблицы, что приходит с базой цен.
+pub const TABLE: u32 = u32::MAX;
+/// Известная цена набора модов: сколько ей минут, сколько людей её нашли, сколько было лотов, были ли числа в том поиске слабее.
+struct Recall { price: trade::Verdict, age: u32, people: u32, total: u32, weaker: bool }
 
 /// Строка файла проверок: одна проверенная игроком вещь.
 struct Past<'a> { time: u64, league: &'a str, div: f32, lo: f32, hi: f32, conf: u8, total: u32, miss: u32, wide: bool, loose: bool, body: &'a str, text: String, stale: bool }
@@ -98,7 +104,7 @@ impl App {
         let model = Model::embedded(&db);
         // курсы на случай, если poe.ninja ещё не ответил: без них лоты в экзалтах не сравнить с дивайнами
         App { known, model, ninja: Ninja { ex: 366.0, chaos: 25.0, ..Ninja::default() }, fresh: None, ninja_left: 0, ninja_try: 0, ninja_gen: 0, cfg, side: -1, learned: Learned::default(), leagues: vec![LEAGUE.into()], history: Vec::new(), view: None, hits: Vec::new(), fonts: Fonts::new(), icons: Icons::embedded(), text: String::new(),
-            search: Limiter::new("5:10:60,15:60:300,30:300:1800"), fetch: Limiter::new("12:4:10,16:12:300,50:300:300"), queue: Vec::new(), running: Vec::new(), next_id: 1, gen: 0, cache: Vec::new(), relax: 0, asked_leagues: false, extra: Vec::new(), stats_try: 0, asked: None, memory: Memory::default(), taste: Taste::default(), others: Taste::default(), base: 0, clock: 0, update_at: 0, strip: Strip::None, common: Common::default(), seed: 0, held: Vec::new(), hub_until: 0, db }
+            search: Limiter::new("5:10:60,15:60:300,30:300:1800"), fetch: Limiter::new("12:4:10,16:12:300,50:300:300"), queue: Vec::new(), running: Vec::new(), next_id: 1, gen: 0, cache: Vec::new(), relax: 0, asked_leagues: false, extra: Vec::new(), stats_try: 0, asked: None, memory: Memory::default(), taste: Taste::default(), others: Taste::default(), base: 0, table: Memory::default(), clock: 0, update_at: 0, strip: Strip::None, common: Common::default(), seed: 0, held: Vec::new(), hub_until: 0, db }
     }
 
     /// Пора ли спросить, делиться ли проверками: база работает, а ответа ещё не было.
@@ -137,7 +143,7 @@ impl App {
         if let Some(g) = &v.guess { apply_guess(&mut r, &it, g, &self.db, &self.known, &self.model, look); } else { rows::pick(&mut r, &it, &self.db, look); }
         rows::habit(&mut r, &it, &self.db, look);
         // вещь с такими же модами уже искали: берём те же моды, что бы ни предложил автовыбор
-        if let (None, Some(q)) = (self.memory.same_item(text), self.remembered(&r, &it, v.opts, now / 1000)) { r = q; }
+        if let (None, Some(q)) = (self.memory.same_item(text), self.remembered(&r, &it, v.opts, v.guess.as_ref().map(|g| g.div), now / 1000)) { r = q; }
         // эту самую вещь уже искали: галочки и числа ставим как в прошлый раз
         if let Some(n) = self.memory.same_item(text) {
             let mut q = r.clone();
@@ -172,26 +178,57 @@ impl App {
         out
     }
 
-    /// Прежний поиск, под который подходит и эта вещь: её строки с теми же галочками. Подходят несколько - берём самый дорогой:
-    /// вещь стоит не меньше, чем лоты с любым набором её модов. Из одинаковых по цене важнее свежий.
-    fn remembered(&self, r: &Rows, it: &Item, o: Opts, now: u64) -> Option<Rows> {
-        if it.unidentified || it.rarity == Rarity::Currency || self.memory.is_empty() { return None; }
-        let ids: Vec<u32> = r.list.iter().filter_map(memory::id).map(|i| hash(&i)).collect();
+    /// Самый дорогой набор модов этой вещи, цена которого уже известна: из своих поисков и из таблицы, что приходит с базой цен.
+    /// Так считает и опытный торговец: таблетку с двумя духами, сундуком и золотом продают по паре духов, остальное - довесок.
+    /// Возвращает строки вещи с галочками этого набора. `guess` - своя оценка вещи целиком.
+    fn remembered(&self, r: &Rows, it: &Item, o: Opts, guess: Option<f32>, now: u64) -> Option<Rows> {
+        if it.unidentified || it.rarity == Rarity::Currency || (self.memory.is_empty() && self.table.is_empty()) { return None; }
+        let have: Vec<(u32, Option<f32>, bool)> = r.list.iter().filter_map(|x| Some((hash(&memory::id(x)?), x.val, x.lower))).collect();
         // ограничение только по базе, уровню или числу использований - ещё не «те же моды»
         let real: Vec<u32> = r.list.iter().filter(|x| !matches!(x.label.as_str(), "Item Level" | "Requires Level" | "Rune Sockets" | "Quality") && x.stat != u16::MAX - 10).filter_map(memory::id).map(|i| hash(&i)).collect();
         let kind = memory::kind(it, &self.db);
-        let mut best: Option<(f32, Rows)> = None;
-        for n in self.memory.fits(&ids, now).filter(|n| n.ask.nums.iter().any(|q| real.contains(&q.id))).take(200) {
-            if best.as_ref().map_or(false, |b| n.price.div <= b.0 * 1.15) { continue; }
+        let mut all: Vec<(f32, &Note)> = Vec::new();
+        for (m, own) in [(&self.memory, true), (&self.table, false)] {
+            // свой поиск при почти равной цене важнее; в таблице одному-двум лотам не верим
+            for n in m.met(&have, now).filter(|n| (own || n.price.conf > 0) && n.ask.nums.iter().any(|q| real.contains(&q.id))) { all.push((n.price.div * if own { 1.15 } else { 1.0 }, n)); }
+        }
+        // от дорогих к дешёвым; первый, что подошёл и по базе, редкости и настройкам списка, и есть ответ
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, n) in all.into_iter().take(120) {
             let mut q = r.clone();
             memory::put_back(&mut q, &n.ask, false);
-            // на вещи есть ещё и дорогой мод, а тот поиск был без него: его цена для неё занижена, лучше предложить полный набор
-            // и предложенный автовыбором, и оставленный им в стороне; кроме тех, что игрок на таких вещах снимает сам
+            // На вещи есть ещё и дорогой мод, а тот поиск был без него. Если его цена и так не ниже оценки всей вещи - годится,
+            // иначе она занижена, и лучше предложить полный набор. Мод, который игрок на таких вещах снимает сам, не в счёт.
             let dear = |a: &rows::Row| matches!(a.q, Q::Stat(_) | Q::Num(..)) && !a.covered && !a.hidden && (a.on && a.mult > 1.3 || a.mult > 2.5 && memory::key(a, &self.db).map_or(true, |k| self.taste.score(&kind, &k) > -memory::SURE));
-            if r.list.iter().zip(&q.list).any(|(a, b)| !b.on && !(a.alt && a.stat == b.stat && q.list.iter().any(|x| x.on && x.stat == a.stat)) && dear(a)) { continue; }
-            if Sign::read(&self.cfg.league, &trade::query(it, &q, &self.db, o, 0)).and_then(|s| n.ask.near(&s)).is_some() { best = Some((n.price.div, q)); }
+            let lost = r.list.iter().zip(&q.list).any(|(a, b)| !b.on && !(a.alt && a.stat == b.stat && q.list.iter().any(|x| x.on && x.stat == a.stat)) && dear(a));
+            if lost && guess.map_or(true, |g| n.price.div < g * 0.8) { continue; }
+            let Some(s) = Sign::read(&self.cfg.league, &trade::query(it, &q, &self.db, o, 0)) else { continue };
+            if s.what == n.ask.what && s.nums.len() == n.ask.nums.len() && s.nums.iter().zip(&n.ask.nums).all(|(a, b)| a.id == b.id) { return Some(q); }
         }
-        best.map(|b| b.1)
+        None
+    }
+
+    /// Что уже известно о цене такого набора модов. Главное - свой поиск, пока он не вчерашний; затем то, на чём сошлись хотя бы двое игроков;
+    /// затем таблица; одному незнакомому ответу верим, только если больше ничего нет.
+    fn recall(&self, s: &Sign, guess: Option<f32>, now: u64) -> Option<Recall> {
+        let minutes = |t: u64| (now.saturating_sub(t) / 60) as u32;
+        let own = self.memory.find(s, now).map(|n| Recall { price: n.price, age: minutes(n.time), people: 0, total: n.total, weaker: false });
+        // одиночному ответу, который в десятки раз расходится со своей оценкой, не верим: так выглядит и ошибка, и обман
+        let odd = |p: f32| guess.map_or(false, |g| !(0.04..=25.0).contains(&(p / g.max(1e-6))));
+        let all = if self.cfg.share == 1 && !self.cfg.hub.is_empty() { self.common.find(s, now).filter(|c| c.2 >= 3 || !odd(c.0.div)).map(|c| Recall { price: c.0, age: (c.1 / 60) as u32, people: c.2, total: self.common.total(s), weaker: false }) } else { None };
+        // старше трёх суток - уже не «надёжность высокая»
+        let aged = |n: &Note, people: u32, weaker: bool| { let mut price = n.price; if now.saturating_sub(n.time) > memory::FRESH { price.conf = price.conf.min(1); } Recall { price, age: minutes(n.time), people, total: n.total, weaker } };
+        let listed = self.table.find(s, now).filter(|n| n.price.conf > 0).map(|n| aged(n, TABLE, false));
+        // свой поиск уже вчерашний, а то же самое недавно нашли другие: рынок с тех пор мог уйти
+        let newer = |x: &Recall| own.as_ref().map_or(true, |o| o.age > 720 && x.age + 180 < o.age);
+        let all = match all { Some(a) if a.people >= 2 && newer(&a) => return Some(a), a => a };
+        if let Some(t) = listed.filter(|t| newer(t)) { return Some(t); }
+        if let Some(x) = own.or(all) { return Some(x); }
+        // те же моды с числами послабее: своё, затем таблица
+        for (m, people) in [(&self.memory, 0), (&self.table, TABLE)] {
+            if let Some((n, weaker)) = m.below(s, now) { return Some(aged(n, people, weaker)); }
+        }
+        None
     }
 
     /// Мгновенная цена: poe.ninja для готовых товаров, своя оценка для остального.
@@ -529,8 +566,8 @@ impl App {
     pub fn embedded_id(&self) -> u32 { Model::embedded(&self.db).day * 24 }
     /// Новая база цен вместо вшитой. false - файл не годится, всё остаётся как было. После неё поправки надо пересчитать (`relearn`).
     pub fn load_base(&mut self, b: &[u8]) -> bool {
-        let (Some(id), Some((m, t))) = (crate::base::id(b), crate::base::read(b, &self.db)) else { return false };
-        self.model = m; self.others = t; self.base = id;
+        let (Some(id), Some((m, t, asks))) = (crate::base::id(b), crate::base::read(b, &self.db)) else { return false };
+        self.model = m; self.others = t; self.table = asks; self.base = id;
         true
     }
     /// Память о прошлых проверках: цены, поправки к оценке и привычки выбора. Всё считается заново по файлу проверок, поэтому
@@ -716,24 +753,16 @@ impl App {
         let known = v.item.rarity == Rarity::Rare && !v.item.unidentified && group_of(v.item.category(&self.db)).is_some();
         v.expect = if known { Some(rows::expect(&v.rows, &v.item, &self.db, self.model.look(&v.item, &self.db))) } else { None };
         // такое уже искали: прежний ответ показываем вместо догадки
-        let known = if v.page == Page::Item && v.item.rarity != Rarity::Currency && (!self.memory.is_empty() || self.cfg.share == 1) {
-            let now = self.clock / 1000;
-            Sign::read(&self.cfg.league, &trade::query(&v.item, &v.rows, &self.db, v.opts, 0)).and_then(|s| {
-                let own = self.memory.find(&s, now).map(|n| (n.price, (now.saturating_sub(n.time) / 60) as u32, 0, n.total));
-                if self.cfg.share != 1 || self.cfg.hub.is_empty() { return own; }
-                let total = self.common.total(&s);
-                // свой поиск верим больше чужого, пока ему меньше двенадцати часов
-                if own.map_or(true, |o| o.1 > 720) && v.phase == Phase::Idle && self.common.need(&s, now) { self.queue.push(Job::Price(s.clone())); }
-                // одиночному ответу, который в десятки раз расходится со своей оценкой, не верим: так выглядит и ошибка, и обман
-                let odd = |p: f32| v.guess.as_ref().map_or(false, |g| !(0.04..=25.0).contains(&(p / g.div.max(1e-6))));
-                let all = self.common.find(&s, now).filter(|c| c.2 >= 3 || !odd(c.0.div)).map(|c| (c.0, (c.1 / 60) as u32, c.2, total));
-                match (own, all) { (Some(o), Some(a)) if o.1 > 720 && a.1 + 180 < o.1 && a.2 >= 2 => Some(a), (Some(o), _) => Some(o), (None, a) => a }
-            })
-        } else { None };
+        let now = self.clock / 1000;
+        let ask = if v.page == Page::Item && v.item.rarity != Rarity::Currency { Sign::read(&self.cfg.league, &trade::query(&v.item, &v.rows, &self.db, v.opts, 0)) } else { None };
+        let (idle, guess) = (v.phase == Phase::Idle, v.guess.as_ref().map(|g| g.div));
+        let known = ask.as_ref().and_then(|s| self.recall(s, guess, now));
+        // общую базу спрашиваем, если своего свежего поиска нет: ему верим больше, пока ему меньше двенадцати часов
+        if let Some(s) = &ask { if self.cfg.share == 1 && !self.cfg.hub.is_empty() && idle && known.as_ref().map_or(true, |k| k.people != 0 || k.weaker || k.age > 720) && self.common.need(s, now) { self.queue.push(Job::Price(s.clone())); } }
+        let Some(v) = self.view.as_mut() else { return };
         // набор модов тот же, но на вещи есть и другие ценные, которых в нём нет: тогда это цена «от»
-        v.least = false;
-        let known = known.map(|k| { v.least = rows::refine(&mut v.rows.clone(), &v.item, &self.db, look(&self.model, &self.taste, &self.others, &v.item, &self.db), k.3); (k.0, k.1, k.2) });
-        v.known = known;
+        v.least = known.as_ref().map_or(false, |k| k.weaker || rows::refine(&mut v.rows.clone(), &v.item, &self.db, look(&self.model, &self.taste, &self.others, &v.item, &self.db), k.total));
+        v.known = known.map(|k| (k.price, k.age, k.people));
         // галочки поменяли: цена на экране относится к прежним. Для новых уже есть своя - показываем её
         if v.phase == Phase::Idle && v.known.is_some() { v.verdict = None; v.verdict_age = None; }
     }
@@ -1736,6 +1765,18 @@ mod tests {
         assert!(c.contains(&Cmd::Redraw));
         let (k, age, people) = a.view.as_ref().unwrap().known.expect("цена от других");
         assert_eq!((k.div, age, people, k.conf), (10.0, 25, 2, 2));
+        // в таблице то же самое нашёл сборщик: двоим игрокам верим больше неё, а одному незнакомому - меньше
+        let q = { let v = a.view.as_ref().unwrap(); Sign::read(LEAGUE, &trade::query(&v.item, &v.rows, &a.db, v.opts, 0)).unwrap() };
+        a.table.keep = 8 * 86_400;
+        a.table.fill(vec![Note { time: T0 / 1000 - 9000, text: 0, ask: q.clone(), price: trade::Verdict { div: 8.0, lo: 7.0, hi: 9.0, conf: 2, ..trade::Verdict::default() }, total: 90, good: true, wide: false }]);
+        assert_eq!(a.recall(&q, None, T0 / 1000).map(|r| (r.price.div, r.people)), Some((10.0, 2)));
+        let one = a.common.clone();
+        a.common = Common::default();
+        a.common.answer(&q, &format!(r#"{{"r":[[{0},0,[{nums}],[30,29,31,2,0],80]]}}"#, T0 / 1000 - 100));
+        assert_eq!(a.recall(&q, None, T0 / 1000).map(|r| (r.price.div, r.people)), Some((8.0, TABLE)));
+        a.table.clear();
+        assert_eq!(a.recall(&q, None, T0 / 1000).map(|r| (r.price.div, r.people)), Some((30.0, 1)));
+        a.common = one;
         // второй раз то же самое не спрашиваем
         a.hide();
         assert!(http(&a.on_item(&tablet(33, GOLD), T0 + 60_000), "/price?w=").is_none() && a.view.as_ref().unwrap().known.is_some());
@@ -1842,6 +1883,80 @@ mod tests {
     }
 
     #[test]
+    fn numbers_go_out_as_written() {
+        // «12% increased Effectiveness» уходило как «не меньше -12»: под такой фильтр подходит любая табличка с этим модом
+        let mut a = app();
+        a.on_item(&tablet(29, "Monsters have 12% increased Effectiveness"), T0);
+        let i = a.view.as_ref().unwrap().rows.list.iter().position(|r| r.text.contains("Effectiveness")).unwrap();
+        if !a.view.as_ref().unwrap().rows.list[i].on { a.act(Act::Row(i), T0); }
+        let v = a.view.as_ref().unwrap();
+        assert!(v.rows.list[i].min == Some(12.0) && !v.rows.list[i].lower);
+        let q = trade::query(&v.item, &v.rows, &a.db, v.opts, 0);
+        assert!(q.contains("\"id\":\"explicit.stat_2065500219\",\"value\":{\"min\":12}"), "{q}");
+        // прежние поиски игрока с минусом находили любой ролл: теперь это «от 10»
+        let s = |n: &str| Sign::read(LEAGUE, &q.replace("{\"min\":12}", &format!("{{\"min\":{n}}}"))).unwrap();
+        assert!(s("-12") == s("10") && s("-14.5") == s("10") && s("12").near(&s("-12")).is_none());
+    }
+
+    #[test]
+    fn dearest_known_set_sets_the_price() {
+        // таблица из базы цен: что нашли сборщик и другие игроки по парам модов
+        let mut a = app();
+        let id = |t: &str| match t { "rare" => "explicit.stat_3793155082", "spirits" => "explicit.stat_775597083", "gold" => "explicit.stat_1276056105", _ => "explicit.stat_1825943485" };
+        let note = |mods: &[(&str, f32)], div: f32, total: u32, ago: u64, conf: u8| {
+            let f: Vec<String> = std::iter::once("{\"id\":\"pseudo.pseudo_number_of_uses_remaining\",\"value\":{\"min\":10}}".to_string()).chain(mods.iter().map(|m| format!("{{\"id\":\"{}\",\"value\":{{\"min\":{}}}}}", id(m.0), m.1))).collect();
+            let body = format!("{{\"query\":{{\"status\":{{\"option\":\"securable\"}},\"type\":\"Overseer Tablet\",\"stats\":[{{\"type\":\"and\",\"filters\":[{}]}}],\"filters\":{{\"type_filters\":{{\"filters\":{{\"rarity\":{{\"option\":\"rare\"}}}}}},\"misc_filters\":{{\"filters\":{{\"corrupted\":{{\"option\":\"false\"}},\"mirrored\":{{\"option\":\"false\"}},\"sanctified\":{{\"option\":\"false\"}}}}}}}}}},\"sort\":{{\"price\":\"asc\"}}}}", f.join(","));
+            Note { time: T0 / 1000 - ago, text: 0, ask: Sign::read(LEAGUE, &body).unwrap(), price: trade::Verdict { div, lo: div * 0.9, hi: div * 1.2, conf, quick: div * 0.87, ..trade::Verdict::default() }, total, good: true, wide: false }
+        };
+        a.table.keep = 8 * 86_400;
+        a.table.fill(vec![note(&[("spirits", 2.0)], 1.0, 2000, 4000, 2), note(&[("spirits", 2.0), ("gold", 20.0)], 1.4, 300, 4000, 2), note(&[("spirits", 2.0), ("rare", 25.0)], 9.5, 240, 100_000, 2), note(&[("gold", 20.0), ("ess", 70.0)], 500.0, 1, 4000, 0), note(&[("rare", 60.0), ("ess", 70.0)], 80.0, 30, 4000, 2)]);
+        let at = |a: &App, t: &str| a.view.as_ref().unwrap().rows.list.iter().position(|r| r.text.contains(t)).unwrap_or_else(|| panic!("нет строки {t}"));
+        let on = |a: &App, t: &str| a.view.as_ref().unwrap().rows.list[at(a, t)].on;
+        // на вещи подходят три набора: берём самый дорогой, не верим единственному лоту по 500 и набору, где монстров вдвое больше
+        a.on_item(&tablet(29, GOLD), T0);
+        let (k, age, people) = a.view.as_ref().unwrap().known.expect("цена из таблицы");
+        assert!(k.div == 9.5 && people == TABLE && age == 1666 && on(&a, "Rare Monsters") && on(&a, "Azmeri") && !on(&a, "Gold") && !on(&a, "Essences"));
+        assert_eq!(asks(&a.pump(T0 + 10)), (0, 0));
+        // сняли монстров - цена пары духов с ничем, то есть просто духов
+        let i = at(&a, "Rare Monsters");
+        a.act(Act::Row(i), T0 + 100);
+        assert_eq!(a.view.as_ref().unwrap().known.unwrap().0.div, 1.0);
+        // монстров почти вдвое больше, чем в том поиске: цена та же, но это «от»
+        a.hide();
+        a.on_item(&tablet(36, GOLD), T0);
+        assert!(a.view.as_ref().unwrap().known.unwrap().0.div == 9.5 && a.view.as_ref().unwrap().least);
+        // монстров меньше, чем искали: та пара уже не подходит
+        a.hide();
+        a.on_item(&tablet(15, GOLD), T0);
+        assert!(a.view.as_ref().unwrap().known.map_or(true, |k| k.0.div < 2.0));
+        // дешёвый набор без дорогого мода ценой вещи не называем: предлагаем полный и показываем свою оценку
+        let mut c = app();
+        c.table.keep = 8 * 86_400;
+        c.table.fill(vec![note(&[("spirits", 2.0), ("ess", 70.0)], 0.2, 900, 4000, 2)]);
+        c.on_item(&tablet(33, GOLD), T0);
+        let v = c.view.as_ref().unwrap();
+        assert!(v.known.is_none() && v.guess.as_ref().unwrap().div > 0.3 && on(&c, "Rare Monsters") && on(&c, "Azmeri"));
+        // свой поиск важнее таблицы
+        a.hide();
+        a.on_item(&tablet(29, GOLD), T0);
+        searched(&mut a, T0, 8.0, 200);
+        a.hide();
+        a.on_item(&tablet(30, GOLD).replace("Transcendental", "Mine"), T0 + 5_000_000);
+        let k = a.view.as_ref().unwrap().known.unwrap();
+        assert!((8.0..8.3).contains(&k.0.div) && k.2 == 0);
+        // но вчерашний свой уступает свежей таблице
+        a.table.fill(vec![Note { time: T0 / 1000 + 90_000, ..note(&[("spirits", 2.0), ("rare", 28.0)], 6.5, 300, 0, 2) }]);
+        a.hide();
+        a.on_item(&tablet(30, GOLD).replace("Transcendental", "Next"), T0 + 100_000_000);
+        let k = a.view.as_ref().unwrap().known.unwrap();
+        assert!(k.0.div == 6.5 && k.2 == TABLE, "{k:?}");
+        // через неделю с лишним таблица молчит
+        a.hide(); a.memory.clear();
+        a.on_item(&tablet(29, GOLD).replace("Transcendental", "Late"), T0 + 10 * 86_400_000);
+        assert!(a.view.as_ref().unwrap().known.is_none());
+    }
+
+    #[test]
     fn wide_search_is_remembered_as_a_lower_bound() {
         // скрин игрока: нашлось 119 лотов по 5-6 дивайнов с пометкой «слишком много», а при новом открытии снова догадка 3.2
         let mut a = app();
@@ -1917,10 +2032,11 @@ mod tests {
         assert_eq!(on(&a), [false, false, true, true]);
         assert!((4.0..4.3).contains(&a.view.as_ref().unwrap().known.unwrap().0.div));
         a.hide();
-        // а без такой привычки дорогой мод терять нельзя: цена набора без него - не цена этой вещи
+        // И без привычки: набор нашли дороже, чем своя оценка всей вещи, - значит, вещь стоит не меньше.
         let habits = std::mem::take(&mut a.taste);
         a.on_item(&tablet(33, GOLD).replace("Transcendental", "Fourth"), T0 + 60_000);
-        assert!(on(&a)[1] && on(&a)[2] && a.view.as_ref().unwrap().known.is_none());
+        let v = a.view.as_ref().unwrap();
+        assert!(v.guess.as_ref().unwrap().div < 4.0 && (4.0..4.3).contains(&v.known.unwrap().0.div));
         a.hide();
         a.taste = habits;
         a.on_item(&tablet(12, GOLD), T0 + 60_000);

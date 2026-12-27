@@ -130,6 +130,7 @@ words! {
     ask_yes: "Делиться", "Share";
     ask_no: "Нет", "No";
     more_mods: "На вещи есть и другие ценные моды: может стоить дороже", "The item has other valuable mods: may be worth more";
+    by_table: "Цена из базы поисков: такие же моды", "Price from the search base: same mods";
     by_common: "Цена из общей базы: такие же моды", "Price from the common base: same mods";
     s_update: "Обновлять программу самой", "Update automatically";
     version: "Версия", "Version";

@@ -17,7 +17,8 @@ pub const GAP: f32 = 6.0;
 // цвета окна
 const BG: Rgba = 0xF2020201; const TITLE: Rgba = 0xF5171513; const BODY: Rgba = 0xF210110E; const EDGE: Rgba = 0xFF21211F; const INPUT: Rgba = 0xFF171513; const IEDGE: Rgba = 0xFF45443D;
 const TXT: Rgba = 0xFFC9C6BC; const DIM: Rgba = 0xFF85837A; const FAINT: Rgba = 0xFF62615B; const WHITE: Rgba = 0xFFFFFFFF; const LBL: Rgba = 0xFF85847F; const MOD: Rgba = 0xFF8E8CF0;
-const SEL: Rgba = 0xFF373735; const OFF: Rgba = 0xFF2C2D2A; const GREEN: Rgba = 0xFF3FCB4F; const RED: Rgba = 0xFFD9634F; const ORANGE: Rgba = 0xFFF08A3C;
+const SEL: Rgba = 0xFF373735; /// То же на шапке: металл под плашкой темнее карточки и с рисунком, поэтому она светлее
+const PICKED: Rgba = 0xFF4A4A47; const OFF: Rgba = 0xFF2C2D2A; const GREEN: Rgba = 0xFF3FCB4F; const RED: Rgba = 0xFFD9634F; const ORANGE: Rgba = 0xFFF08A3C;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Act { None, Drag, Close, Gear, League, History, Row(usize), Base, Name, Hidden, Mode(u8), Relax, DropNext, EstOpen, Apply, Search, Again, Site, Drop(u8), Refine, Pick(u8, u8), Input(usize, bool), Lot(usize), /// Перейти к покупке лота
@@ -268,20 +269,19 @@ impl View {
         // шапка приподнята над карточкой: под ней мягкая тень
         p.grad((x, y + h, w, 9.0), 0xC0000000, 0x00000000, true);
         if let Some(v) = &mut p.cv { v.paste(x, y, w, h, |pw, ph| p.fs.plate(it.rarity, it.mods.iter().any(|m| m.ty == Ty::Desecrated), pw, ph)); }
-        // строка имени; если её можно искать, слева ромб-галочка
+        // строка имени; если её можно искать, то выбранная стоит на такой же плашке, как выбранный мод
         let line = |p: &mut Pen, s: &str, ty: f32, size: f32, pick: Option<(bool, Act)>| {
             let s = p.fit(Font::Item, size, w - 116.0, s);
             let tw = p.width(Font::Item, size, &s);
             let x = W_MAIN / 2.0 - tw / 2.0;
+            if let Some((on, a)) = pick {
+                let b = (x - 7.0, ty - size * 0.83, tw + 14.0, size * 1.12);
+                if on { p.rect(b.0, b.1, b.2, b.3, PICKED); } else if self.hover == a { p.rect(b.0, b.1, b.2, b.3, 0x30FFFFFF); }
+                p.hit((b.0 - 4.0, b.1 - 1.0, b.2 + 8.0, b.3 + 2.0), a);
+            }
             for (dx, dy) in [(0.0, 1.2), (-0.8, 0.0), (0.8, 0.0)] { p.text(Font::Item, size, x + dx, ty + dy, 0xB0000000, &s); }
             let hot = pick.map_or(false, |k| self.hover == k.1);
             p.text(Font::Item, size, x, ty, if hot { WHITE } else { c }, &s);
-            if let Some((on, a)) = pick {
-                let (dx, dy) = (x - 13.0, ty - size * 0.31);
-                p.diamond(dx, dy, 5.2, if on || hot { c } else { 0xFF9A9684 }, false);
-                if on { p.poly(&[(dx, dy - 2.9), (dx + 2.9, dy), (dx, dy + 2.9), (dx - 2.9, dy)], c); }
-                p.hit((dx - 9.0, ty - size, tw + 32.0, size + 6.0), a);
-            }
         };
         if two {
             let uniq = it.rarity == Rarity::Unique;
@@ -429,7 +429,7 @@ impl View {
         let mut y = top;
         p.rect(12.0, top, 400.0, self.est_height, 0xF2171513);
         p.frame(12.0, top, 400.0, self.est_height, EDGE);
-        p.center(Font::Bold, 13.0, W_MAIN / 2.0, y + 19.0, 0xFFF3E7CF, t(l, if self.phase == Phase::Busy && self.known.is_none() && self.quote.is_none() { W::on_trade } else if self.verdict.is_some() { if self.phase == Phase::Idle { W::by_before } else { W::by_trade } } else if let Some(k) = &self.known { if k.2 > 0 { W::by_common } else { W::by_memory } } else { W::est }));
+        p.center(Font::Bold, 13.0, W_MAIN / 2.0, y + 19.0, 0xFFF3E7CF, t(l, if self.phase == Phase::Busy && self.known.is_none() && self.quote.is_none() { W::on_trade } else if self.verdict.is_some() { if self.phase == Phase::Idle { W::by_before } else { W::by_trade } } else if let Some(k) = &self.known { match k.2 { 0 => W::by_memory, crate::app::TABLE => W::by_table, _ => W::by_common } } else { W::est }));
         // стрелка на той стороне, где выезжает панель «что влияет на цену»
         if !self.parts().is_empty() {
             let (left, hot) = (self.side < 0, self.hover == Act::EstOpen);
@@ -457,7 +457,7 @@ impl View {
             y = self.three(p, y, [(W::fast, k.quick), (W::market, k.div), (W::slow, k.hi.max(k.div))], self.least);
             let conf = if *age > 2160 { 0 } else if *age > 720 { k.conf.min(1) } else { k.conf };
             let when = format!("{} {}", self.ago(*age as i64), t(l, W::ago));
-            y = self.trust(p, y, conf, &if *people > 0 { format!("{}, {when}", players(l, *people)) } else { when });
+            y = self.trust(p, y, conf, &if *people > 0 && *people != crate::app::TABLE { format!("{}, {when}", players(l, *people)) } else { when });
             if k.stale { note.push((ORANGE, t(l, W::stale).to_string())); }
             if self.least { note.push((ORANGE, t(l, W::more_mods).to_string())); }
         } else if let Some(q) = &self.quote {

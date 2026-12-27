@@ -151,6 +151,13 @@ def main():
                     elif c.get('min') == 1 and 'max' not in c: konst = None
                 add(t, suf, neg=flag(v) != base, konst=konst)
         for i, v in fresh.items(): owner.setdefault(i, v)
+    # Строка слово в слово как у трейда - число ровно такое, как написано. В описаниях игры у некоторых модов есть и вариант
+    # с переворотом знака под тем же текстом («Monsters have #% increased Effectiveness»): он бы отправил «не меньше -12» вместо 12.
+    for suf in order:
+        for x in stats[suf]['texts']:
+            nf, lits = normal(x)
+            lits = tuple((i, v) for i, v in enumerate(lits) if v is not None)
+            for k in [k for k in templ[nf] if k[0] == index[suf] and k[1] and k[3] == lits]: del templ[nf][k]
 
     # 3. подсказки: какой аффикс даёт какой номер (только там, где текст неоднозначен)
     amb = set()

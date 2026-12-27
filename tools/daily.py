@@ -7,7 +7,7 @@
 Новая оценка уходит людям, только если на настоящих поисках она не хуже прежней. Журнал: snapshot/daily.log.
 Готовый `dev` (Linux) лежит в ~/.local/share/pricecheck: для ежедневной работы ни Rust, ни zig не нужны.
 """
-import collections, fcntl, glob, json, os, re, subprocess, sys, tempfile, time, urllib.request
+import collections, fcntl, glob, json, os, random, re, subprocess, sys, tempfile, time, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
@@ -55,7 +55,14 @@ def main(dry):
 
 
 def learn(dry):
-    if os.path.exists(os.path.join(CONF, 'hub.url')): say('общая база:', run(sys.executable, os.path.join(ROOT, 'server/deploy.py'), 'pull', os.path.join(SNAP, 'shared.jsonl')).strip())
+    checks = os.path.join(SNAP, 'shared.jsonl')
+    if os.path.exists(os.path.join(CONF, 'hub.url')): say('общая база:', run(sys.executable, os.path.join(ROOT, 'server/deploy.py'), 'pull', checks).strip())
+    # чужие проверки дольше двух недель не держим: так обещано в README
+    if os.path.exists(checks):
+        with open(checks, encoding='utf-8') as f, open(checks + '.tmp', 'w', encoding='utf-8') as o:
+            os.chmod(checks + '.tmp', 0o600)
+            o.writelines(l for l in f if time.time() - json.loads(l)['t'] < 14 * 86400)
+        os.replace(checks + '.tmp', checks)
     with tempfile.TemporaryDirectory(dir=SNAP) as t:
         p = lambda n: os.path.join(t, n)
         say(run(sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'text', SNAP, p('train.txt')).strip())
@@ -73,7 +80,11 @@ def learn(dry):
         # номер растёт всегда, даже если пересчитать дважды за час: файл с прежним номером люди второй раз не скачают
         n = max(int(time.time() // 3600), last_base() + 1)
         base = p(f'base-{n}.bin')
-        run(DEV, 'base', base, str(n), p('model.bin'), p('freq.bin'), p('picks.txt'))
+        # цены наборов модов, которые уже нашли: сборщик, хозяин и люди, если двое сошлись
+        league = json.load(open(os.path.join(SNAP, 'about.json')))['league']
+        r = snapshot.rates(league)
+        say('поисков в таблицу:', snapshot.prices(SNAP, p('asks.jsonl'), league, {'divine': 1.0, 'exalted': 1 / r['exalted'], 'chaos': 1 / r['chaos']}))
+        run(DEV, 'base', base, str(n), p('model.bin'), p('freq.bin'), p('picks.txt'), p('asks.jsonl'))
         say(run(DEV, 'base?', base, os.path.join(ROOT, 'tests/items')).strip().splitlines()[-1])
         old = json.load(open(LAST)) if os.path.exists(LAST) else {}
         # хуже - это заметно выросла ошибка, поехал уровень цен или вид вещей, который раньше оценивали, пропал из отчёта
@@ -120,25 +131,39 @@ def publish(n, base):
 
 
 def more():
-    """Вопросы на следующие сутки: тем видам вещей, где настоящих поисков меньше всего. Сборщик один, второго не запускаем."""
-    if 'snapshot.py asks' in run('ps', '-eo', 'args', ok=False): say('сбор ещё идёт'); return
-    have = collections.Counter({c: 0 for c in snapshot.CATS})
-    for f in glob.glob(os.path.join(SNAP, 'floor', '*.jsonl*')): have[os.path.basename(f).split('.jsonl')[0].replace('.old', '')] += sum(1 for _ in snapshot.lines(f))
-    share = {c: 1 / (30 + have[c]) * (4 if c == 'map.tablet' else 2 if c in ('jewel', 'accessory.ring', 'accessory.amulet', 'accessory.belt') else 1) for c in have}
+    """Вопросы сборщику на следующие сутки. Таблички он перебирает сам, здесь - остальные виды вещей, а первым делом то, что искали люди:
+    чужую цену проверяем, свою через полтора дня обновляем."""
+    have = collections.Counter({c: 0 for c in snapshot.CATS if c != 'map.tablet'})
+    for f in glob.glob(os.path.join(SNAP, 'floor', '*.jsonl*')):
+        c = os.path.basename(f).split('.jsonl')[0]
+        if c in have: have[c] += sum(1 for _ in snapshot.lines(f))
+    share = {c: 1 / (30 + have[c]) * (2 if c in ('jewel', 'accessory.ring', 'accessory.amulet', 'accessory.belt') else 1) for c in have}
     total = sum(share.values())
+    want = {}
+    for x in snapshot.shared(os.path.join(SNAP, 'shared.jsonl')):
+        if x['p'][3] >= 1 and '"type":"count"' not in x['body'] and time.time() - x['time'] < 5 * 86400:
+            old = want.get(x['body'])
+            want[x['body']] = {'cat': x['cat'], 'text': x['text'] if x['own'] else '', 'body': x['body'], 'n': (old['n'] if old else 0) + 1, 'after': max(old['after'] if old else 0, x['time'] + (129600 if x['own'] else 0))}
+    # срок обновить ещё не пришёл - спросим завтра; ответ, который новее этого срока, второй раз не спрашиваем
+    first = sorted((x for x in want.values() if x['after'] < time.time()), key=lambda x: -x['n'])[:150]
     with tempfile.NamedTemporaryFile('w', dir=SNAP, suffix='.txt', delete=False) as t: pass
-    run(sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'text', SNAP, t.name)
-    out = subprocess.run([DEV, 'asks', t.name] + [f'{c}:{max(5, round(1400 * s / total))}' for c, s in share.items()], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=300)
-    os.remove(t.name)
-    if out.returncode or not out.stdout: say('вопросы не составились'); return
-    out = out.stdout.splitlines(True)
-    import random
-    random.shuffle(out)
+    try:
+        run(sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'text', SNAP, t.name)
+        out = subprocess.run([DEV, 'asks', t.name] + [f'{c}:{max(5, round(700 * s / total))}' for c, s in share.items()], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=300)
+    finally: os.remove(t.name)
+    rest = [l for l in out.stdout.splitlines(True) if l.startswith('{')]
+    if out.returncode or not rest: say('вопросы не составились'); return
+    random.shuffle(rest)
     src = os.path.join(SNAP, 'asks.jsonl')
-    with open(src, 'w', encoding='utf-8') as o: o.writelines(out)
-    log = open(os.path.join(SNAP, 'collect.log'), 'a')
-    subprocess.Popen([sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'asks', SNAP, src], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
-    say('новых вопросов', len(out))
+    with open(src + '.tmp', 'w', encoding='utf-8') as o: o.writelines([json.dumps(x, ensure_ascii=False) + '\n' for x in first] + rest)
+    os.replace(src + '.tmp', src)
+    say('вопросов от людей', len(first), 'и для оценки', len(rest))
+    # сборщик работает без остановки и новый список увидит сам; запускаем, только если его нет: например, сервер перезагружали
+    if 'snapshot.py explore' in run('ps', '-eo', 'args', ok=False): return
+    log = os.path.join(SNAP, 'collect.log')
+    if os.path.exists(log) and os.path.getsize(log) > 3_000_000: os.replace(log, log + '.old')
+    with open(log, 'a') as o: subprocess.Popen([sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'explore', SNAP], stdout=o, stderr=o, stdin=subprocess.DEVNULL, start_new_session=True)
+    say('сборщик запущен')
 
 
 if __name__ == '__main__': main(sys.argv[1:] == ['dry'])

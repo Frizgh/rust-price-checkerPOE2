@@ -197,6 +197,19 @@ fn main() {
                 }
             }
         }
+        // Вопросы по точным наборам модов: dev sets вещи.txt -> на каждую вещь строка запроса, где отмечены все её моды и только они.
+        // Составляет сама программа, поэтому ответы сборщика годятся в таблицу «набор модов - цена» при любом виде запроса.
+        Some("sets") => {
+            use pricecheck::{rows::{self, Kind, Q}, trade};
+            let k = rows::Known::new(&db);
+            for p in std::fs::read_to_string(&a[1]).unwrap().split("####\n").skip(1) {
+                let Ok(it) = Item::parse(p, &db) else { println!(); continue };
+                let mut r = rows::build(&it, &db, &k);
+                let mut n = 0;
+                for x in r.list.iter_mut() { if x.kind == Kind::Explicit && matches!(x.q, Q::Stat(_)) { x.on = true; if x.lower { x.max = x.val; } else { x.min = x.val; } n += 1; } }
+                println!("{}", if n == p.matches("Modifier \"").count() { trade::query(&it, &r, &db, trade::Opts { status: 0, listed: 0, currency: 0 }, 0) } else { String::new() });
+            }
+        }
         Some("first") => {
             use pricecheck::{app, estimate::Model, rows, trade};
             let (k, m) = (rows::Known::new(&db), Model::embedded(&db));
@@ -216,14 +229,69 @@ fn main() {
         }
         // ссылки на лоты из сохранённого ответа трейда
         Some("links") => for o in pricecheck::trade::parse_lots(&std::fs::read_to_string(&a[1]).unwrap(), 0, |_| 1.0).unwrap() { println!("{}", pricecheck::trade::lot_link(pricecheck::app::LEAGUE, &o, 0)); },
-        // база цен для рассылки: dev base выход.bin номер model.bin freq.bin [picks.txt]
+        // база цен для рассылки: dev base выход.bin номер model.bin freq.bin [picks.txt [поиски.jsonl]]
         // и проверка, что программа её примет, а оценки знакомых вещей не разъехались: dev base? base.bin
         Some("base") => {
             let r = |i: usize| std::fs::read(&a[i]).unwrap();
-            let (m, f, t) = (r(3), r(4), a.get(5).map(|p| std::fs::read(p).unwrap()).unwrap_or_default());
-            let b = pricecheck::base::write(a[2].parse().unwrap(), &[("model", &m), ("freq", &f), ("taste", &t)]);
+            let (m, f, t, q) = (r(3), r(4), a.get(5).map(|p| std::fs::read(p).unwrap()).unwrap_or_default(), a.get(6).map(|p| table(&std::fs::read_to_string(p).unwrap())).unwrap_or_default());
+            let b = pricecheck::base::write(a[2].parse().unwrap(), &[("model", &m), ("freq", &f), ("taste", &t), ("asks", &q)]);
+            // программа должна прочитать таблицу целиком: испорченную она молча пропустит
+            let n = a.get(6).map_or(0, |p| notes(&std::fs::read_to_string(p).unwrap()).len());
+            assert_eq!(pricecheck::base::read(&b, &db).expect("база не читается").2.len(), n, "таблица поисков не читается");
             std::fs::write(&a[1], &b).unwrap();
             println!("{} байт", b.len());
+        }
+        // Что игрок увидел бы сразу, без поиска, на вещах, цену которых потом нашли: dev seen проверки.jsonl база.bin [память]
+        // «память» - программа помнит предыдущие проверки из этого же файла.
+        Some("seen") => {
+            use pricecheck::{app::{App, Config, TABLE}, json::J, memory::Note, memory::Sign};
+            let warm = a.get(3).is_some();
+            let mut app = App::new(Config { league: "Conquerors of Wraeclast".into(), ..Config::default() });
+            if !app.load_base(&std::fs::read(&a[2]).unwrap()) { println!("база не годится"); std::process::exit(1); }
+            let mut all: Vec<(u8, f32)> = Vec::new();
+            for l in std::fs::read_to_string(&a[1]).unwrap().lines() {
+                let Some(j) = J::parse(l) else { continue };
+                let (Some(ask), Some(p)) = (Sign::read(j.get("league").str(), j.get("body").str()), found(&j)) else { continue };
+                let time = j.get("time").num().unwrap_or(0.0) as u64;
+                app.hide();
+                // без памяти смотрим «сегодняшними» глазами: таблица могла появиться позже самих проверок
+                let now = if warm { time } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() };
+                app.on_item(j.get("text").str(), now * 1000);
+                let Some(v) = app.view.as_ref() else { continue };
+                let on = |f: &dyn Fn(&pricecheck::rows::Row) -> bool| v.rows.list.iter().filter(|x| f(x)).map(|x| if x.label.is_empty() { x.text.split(' ').filter(|w| w.len() > 3).take(5).collect::<Vec<_>>().join(" ") } else { x.label.clone() }).collect::<Vec<_>>().join(" + ");
+                let mine = on(&|x| pricecheck::memory::id(x).map_or(false, |i| ask.nums.iter().any(|n| n.id == pricecheck::memory::hash(&i))));
+                let (src, div) = match (&v.known, &v.guess) { (Some(k), _) => (if k.2 == TABLE { 2 } else { 1 }, k.0.div), (None, Some(g)) => (0, g.div), _ => (3, 0.0) };
+                let e = (div / p.div).log2();
+                if div > 0.0 && p.conf > 0 && !ask.partial { all.push((src, e)); }
+                println!("{:<6} видно {:>7.2}{} нашли {:>7.2} ({:>5}, {}) ×{:<5.2} | сам: {} | игрок: {}", ["оценка", "своё", "базa", "нет"][src as usize], div, if v.least { "+" } else { " " }, p.div, j.get("total").num().unwrap_or(0.0), p.conf, e.exp2(), on(&|x| x.on && pricecheck::memory::id(x).is_some()), mine);
+                if warm && !ask.partial { app.memory.add(Note { time, text: pricecheck::memory::hash(j.get("text").str()), ask, price: p, total: j.get("total").num().unwrap_or(0.0) as u32, good: true, wide: false }); }
+            }
+            for (n, name) in [(9, "всё"), (0, "своя оценка"), (1, "память"), (2, "таблица")] {
+                let mut e: Vec<f32> = all.iter().filter(|x| n == 9 || x.0 == n).map(|x| x.1).collect();
+                if e.is_empty() { continue; }
+                e.sort_by(f32::total_cmp);
+                let mid = e[e.len() / 2];
+                let inside = |k: f32| e.iter().filter(|x| x.abs() <= k.log2()).count() * 100 / e.len();
+                let mut d: Vec<f32> = e.iter().map(|x| x.abs()).collect(); d.sort_by(f32::total_cmp);
+                println!("ИТОГ {name}: {} вещей, обычная ошибка ×{:.2}, сдвиг ×{:.2}, в пределах ×1.3: {}%, ×2: {}%", e.len(), d[d.len() / 2].exp2(), mid.exp2(), inside(1.3), inside(2.0));
+            }
+        }
+        // оценка против найденных цен: dev real проверки.txt model.bin ...
+        Some("real") => {
+            use pricecheck::{estimate::Model, rows::Known};
+            let k = Known::new(&db);
+            let ms: Vec<Model> = a[2..].iter().map(|p| Model::read(&std::fs::read(p).unwrap(), &db).unwrap()).collect();
+            let mut e: Vec<Vec<f32>> = vec![Vec::new(); ms.len()];
+            for p in std::fs::read_to_string(&a[1]).unwrap().split("####\t").skip(1) {
+                let (h, b) = p.split_once('\n').unwrap();
+                let f: Vec<&str> = h.split('\t').collect();
+                let Ok(i) = Item::parse(b, &db) else { continue };
+                let real: f32 = f[0].parse().unwrap();
+                let g: Vec<f32> = ms.iter().map(|m| m.guess(&i, &db, &k).map_or(0.0, |g| g.div)).collect();
+                if g[0] > 0.0 && !pricecheck::rows::blank_base(&i, &db) { for (e, g) in e.iter_mut().zip(&g) { e.push((g / real).log2()); } }
+                println!("{:<11} нашли {real:>7.2} ({:>5} лотов, модов {}, надёжность {}) оценка {} | {}", i.category(&db), f[2], f[4], f[5], g.iter().map(|g| format!("{g:>7.2}")).collect::<Vec<_>>().join(" "), i.mods.iter().filter(|m| m.gen != pricecheck::data::Gen::None).map(|m| m.text.chars().take(46).collect::<String>()).collect::<Vec<_>>().join("; "));
+            }
+            for (n, e) in e.iter().enumerate() { let mut v = e.clone(); v.sort_by(f32::total_cmp); let mut d: Vec<f32> = e.iter().map(|x| x.abs()).collect(); d.sort_by(f32::total_cmp); if d.is_empty() { continue; } println!("ИТОГ {}: вещей {}, ошибка ×{:.2}, сдвиг ×{:.2}, в пределах ×2 {:.0}%", a[2 + n].rsplit('/').next().unwrap(), d.len(), d[d.len() / 2].exp2(), v[v.len() / 2].exp2(), d.iter().filter(|x| **x <= 1.0).count() as f32 / d.len() as f32 * 100.0); }
         }
         // вид вещи для каждой проверки из общей базы: dev kinds проверки.jsonl выход.json -> [[кто, вид, строки], ...]
         Some("kinds") => {
@@ -242,7 +310,7 @@ fn main() {
         Some("base?") => {
             use pricecheck::{estimate::Model, rows::Known};
             let b = std::fs::read(&a[1]).unwrap();
-            let Some((new, taste)) = pricecheck::base::read(&b, &db) else { println!("НЕ ГОДИТСЯ: программа такую базу не примет"); std::process::exit(1) };
+            let Some((new, taste, asks)) = pricecheck::base::read(&b, &db) else { println!("НЕ ГОДИТСЯ: программа такую базу не примет"); std::process::exit(1) };
             let (old, k) = (Model::embedded(&db), Known::new(&db));
             let mut d: Vec<f32> = Vec::new();
             for f in std::fs::read_dir(&a[2]).unwrap() {
@@ -250,9 +318,12 @@ fn main() {
                 if let (Some(x), Some(y)) = (old.guess(&i, &db, &k), new.guess(&i, &db, &k)) { if !(y.div.is_finite() && y.div > 0.0 && y.lo <= y.div && y.hi >= y.div) { println!("НЕ ГОДИТСЯ: {} -> {}", i.base, y.div); std::process::exit(1); } d.push((y.div / x.div).log2()); }
             }
             d.sort_by(f32::total_cmp);
-            let (mid, far) = (d[d.len() / 2], d.iter().map(|v| v.abs()).fold(0.0, f32::max));
-            println!("номер {:?}, видов вещей с оценкой {}, привычек {}, проверено вещей {}: сдвиг ×{:.2}, самый большой ×{:.1}", pricecheck::base::id(&b), new.groups.iter().filter(|g| !g.roots.is_empty()).count(), taste.map.len(), d.len(), mid.exp2(), far.exp2());
-            if mid.abs() > 2.0 || far > 6.0 { println!("НЕ ГОДИТСЯ: оценки разъехались"); std::process::exit(1); }
+            // одна-две вещи могут подорожать в десятки раз: про них как раз и узнали новое. А если разъехалась каждая пятая - база испорчена
+            let mut a: Vec<f32> = d.iter().map(|v| v.abs()).collect();
+            a.sort_by(f32::total_cmp);
+            let (mid, far, most) = (d[d.len() / 2], a[a.len() * 4 / 5], a[a.len() - 1]);
+            println!("номер {:?}, видов вещей с оценкой {}, привычек {}, цен наборов {}, проверено вещей {}: сдвиг ×{:.2}, у четырёх из пяти до ×{:.1}, самый большой ×{:.1}", pricecheck::base::id(&b), new.groups.iter().filter(|g| !g.roots.is_empty()).count(), taste.map.len(), asks.len(), d.len(), mid.exp2(), far.exp2(), most.exp2());
+            if mid.abs() > 2.0 || far > 3.0 { println!("НЕ ГОДИТСЯ: оценки разъехались"); std::process::exit(1); }
         }
         // шапки всех редкостей друг под другом: dev plate кадр.png ширина высота
         Some("plate") => {
@@ -308,6 +379,36 @@ fn png(path: &str, w: i32, h: i32, px: &[u32]) {
     std::fs::write(path, o).unwrap();
 }
 
+/// Итог поиска из строки: готовый `p` [цена, низ, верх, надёжность, залежались] или по лотам `l` [[цена, сколько минут висит, кто], ...] - так же, как в программе.
+fn found(j: &pricecheck::json::J) -> Option<pricecheck::trade::Verdict> {
+    use pricecheck::trade::{verdict, Lot, Verdict};
+    let n = |v: &pricecheck::json::J| v.num().unwrap_or(0.0);
+    let p: Vec<f32> = j.get("p").arr().iter().map(|v| n(v) as f32).collect();
+    if let [div, lo, hi, conf, stale] = p[..] { return Some(Verdict { div, lo, hi, conf: conf as u8, stale: stale > 0.0, ..Verdict::default() }); }
+    let l: Vec<Lot> = j.get("l").arr().iter().filter_map(|x| if let [d, a, w] = x.arr() { Some(Lot { div: n(d) as f32, age_min: n(a) as i64, account: w.str().into(), ..Lot::default() }) } else { None }).collect();
+    verdict(&l, n(j.get("total")) as u32)
+}
+/// Поиски построчно {league, body, p или l, total, time}, от старых к новым -> таблица «набор модов - цена».
+fn table(s: &str) -> Vec<u8> {
+    let mut m = pricecheck::memory::Memory::default();
+    m.fill(notes(s));
+    pricecheck::base::pack_asks(&m)
+}
+fn notes(s: &str) -> Vec<pricecheck::memory::Note> {
+    use pricecheck::{json::J, memory::{Note, Sign}};
+    let mut all: Vec<Note> = Vec::new();
+    for l in s.lines() {
+        let Some(j) = J::parse(l) else { continue };
+        let Some(ask) = Sign::read(j.get("league").str(), j.get("body").str()) else { continue };
+        let Some(p) = found(&j) else { continue };
+        // один-два случайных лота - ещё не цена
+        if p.conf < 1 || ask.partial || ask.nums.is_empty() || !(p.div > 0.0 && p.lo > 0.0 && p.lo <= p.div && p.hi >= p.div && p.hi < 1e6) { continue; }
+        // тот же вопрос спросили снова: новый ответ вместо прежнего
+        all.retain(|n| n.ask.near(&ask).map_or(true, |d| d >= 0.05));
+        all.push(Note { time: j.get("time").num().unwrap_or(0.0) as u64, text: 0, ask, total: j.get("total").num().unwrap_or(0.0) as u32, good: true, wide: false, price: p });
+    }
+    all
+}
 fn draw(a: &[String]) {
     use pricecheck::{app::{App, Config}, ui::Act, ninja::Ninja};
     let mut app = App::new(Config::default());
@@ -315,7 +416,10 @@ fn draw(a: &[String]) {
     if let Ok(h) = std::env::var("HUB") { app.cfg.hub = "https://hub.example/v1".into(); app.cfg.share = (h == "2") as u8; app.cfg.id = "00000000000000aa".into(); }
     let dir = std::env::var("PC").unwrap_or_default();
     if let Ok(s) = std::fs::read_to_string(format!("{dir}/ninja.txt")) { app.ninja = Ninja::load(&s).unwrap(); app.ninja.time = 1_798_320_600; }
-    let now = 1_798_320_600_000u64;
+    // BASE=файл - работать на скачанной базе цен, тогда и время нынешнее: таблица поисков живёт неделю
+    let base = std::env::var("BASE").map_or(false, |p| app.load_base(&std::fs::read(p).unwrap()));
+    let now = if base { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 } else { 1_798_320_600_000 };
+    if base { app.ninja.time = now / 1000; }
     let scale: f32 = a.get(3).map_or(1.0, |s| s.parse().unwrap());
     let text = std::fs::read_to_string(&a[1]).unwrap();
     let t0 = std::time::Instant::now();
@@ -338,6 +442,8 @@ fn draw(a: &[String]) {
             "next" => { app.hide(); app.on_item(&std::fs::read_to_string(std::env::var("NEXT").unwrap()).unwrap(), now + 7_200_000); }
             "fly" => v.unwrap().fly = true,
             "right" => app.side = 1,
+            "base" => { app.act(Act::Base, now); }
+            "name" => { app.act(Act::Name, now); }
             "tag" => tag = true,
             "search" => {
                 let c = app.act(Act::Search, now);

@@ -3,7 +3,8 @@
 use crate::data::Db;
 use crate::estimate::{Model, GROUPS};
 use crate::freq::Freq;
-use crate::memory::Taste;
+use crate::memory::{Memory, Note, Num, Sign, Taste};
+use crate::trade::Verdict;
 
 const MAGIC: &[u8] = b"PCB1";
 /// Больше такого файла не бывает: на диске он вдвое меньше картинки окна.
@@ -31,8 +32,44 @@ fn parts(b: &[u8]) -> Option<Vec<(&str, &[u8])>> {
     }
     Some(o)
 }
+/// Таблица «набор модов - цена»: поиски сборщика и тех, кто делится проверками. Без имён и вещей, только вопрос и ответ.
+pub fn pack_asks(m: &Memory) -> Vec<u8> {
+    let mut o = Vec::new();
+    for n in m.iter() {
+        o.extend((n.time as u32).to_le_bytes()); o.extend(n.ask.what.to_le_bytes()); o.extend(n.total.to_le_bytes());
+        for v in [n.price.div, n.price.lo, n.price.hi] { o.extend(v.to_le_bytes()); }
+        o.push(n.price.conf | (n.price.stale as u8) << 7); o.push(n.ask.nums.len() as u8);
+        for q in &n.ask.nums { o.extend(q.id.to_le_bytes()); o.extend(q.lo.to_le_bytes()); o.extend(q.hi.to_le_bytes()); o.push(q.tight as u8); }
+    }
+    miniz_oxide::deflate::compress_to_vec(&o, 9)
+}
+fn asks(b: &[u8]) -> Option<Memory> {
+    let d = miniz_oxide::inflate::decompress_to_vec_with_limit(b, 4 << 20).ok()?;
+    let mut p = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> { let r = d.get(p..p.checked_add(n)?)?; p += n; Some(r) };
+    let mut m = Memory::default();
+    m.keep = 8 * 86_400;
+    let mut all: Vec<Note> = Vec::new();
+    while let Some(t) = take(4) {
+        let u = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let f = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let time = u(t) as u64;
+        let (what, total) = (u(take(4)?), u(take(4)?));
+        let (div, lo, hi) = (f(take(4)?), f(take(4)?), f(take(4)?));
+        let (c, n) = { let b = take(2)?; (b[0], b[1] as usize) };
+        let mut nums = Vec::with_capacity(n);
+        for _ in 0..n { nums.push(Num { id: u(take(4)?), lo: f(take(4)?), hi: f(take(4)?), tight: take(1)?[0] == 1 }); }
+        // одна странная запись - не повод выбрасывать остальные
+        if !(div > 0.0 && lo > 0.0 && lo <= div && hi >= div && hi < 1e6) || nums.iter().any(|q| q.lo.is_infinite() || q.hi.is_infinite()) { continue; }
+        let stale = c & 0x80 != 0;
+        all.push(Note { time, text: 0, ask: Sign { what, nums, ..Sign::default() }, total, good: true, wide: false, price: Verdict { div, lo, hi, conf: (c & 0x7F).min(2), stale, quick: lo * if stale { 0.85 } else { 0.97 }, ..Verdict::default() } });
+        if all.len() > 20_000 { return None; }
+    }
+    m.fill(all);
+    Some(m)
+}
 /// Читает файл. Проверяет, что оценка есть хотя бы для пяти видов вещей, а частоты - для большинства: обрезанная база хуже вшитой.
-pub fn read(b: &[u8], db: &Db) -> Option<(Model, Taste)> {
+pub fn read(b: &[u8], db: &Db) -> Option<(Model, Taste, Memory)> {
     let p = parts(b)?;
     let get = |n: &str| p.iter().find(|x| x.0 == n).map(|x| x.1);
     let mut m = Model::read(get("model").filter(|m| m.len() >= 8)?, db)?;
@@ -42,7 +79,8 @@ pub fn read(b: &[u8], db: &Db) -> Option<(Model, Taste)> {
     if !whole { return None; }
     m.freq = Freq::read(get("freq")?).filter(|f| GROUPS.iter().flat_map(|g| g.1).filter(|c| f.cats.contains_key(**c)).count() >= 15)?;
     let taste = get("taste").and_then(|t| std::str::from_utf8(t).ok()).map_or_else(Taste::default, Taste::load);
-    Some((m, taste))
+    // таблица поисков - отдельная польза: испорченная она не повод отказываться от всей базы, но и сама тогда не нужна
+    Some((m, taste, get("asks").and_then(asks).unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -57,7 +95,7 @@ mod tests {
         let t = "map.tablet\tastat_1\t3.00\t0.00\t3.000\n";
         let b = write(500_000, &[("model", M), ("новое", b"???"), ("freq", F), ("taste", t.as_bytes())]);
         assert_eq!(id(&b), Some(500_000));
-        let (m, taste) = read(&b, &db).expect("файл целый");
+        let (m, taste, _) = read(&b, &db).expect("файл целый");
         assert!(m.groups.len() == GROUPS.len() && m.freq.cats.len() >= 15 && taste.map.len() == 1);
         // без общего выбора модов тоже годится, без частот или оценки - нет
         assert!(read(&write(1, &[("model", M), ("freq", F)]), &db).is_some());
@@ -67,5 +105,12 @@ mod tests {
         // испорченный байт: либо отказ, либо годная база, но не падение
         for i in (0..b.len()).step_by(701) { let mut c = b.clone(); c[i] ^= 0x5A; let _ = read(&c, &db); }
         assert!(id(b"MZ").is_none() && id(&vec![0; MOST + 1]).is_none());
+        // таблица поисков возвращается такой же, обрезанная - не читается вовсе
+        let mut s = Memory::default();
+        for i in 0..50u32 { s.add(Note { time: 1000 + i as u64, text: 0, ask: Sign { what: i, nums: vec![Num { id: 7, lo: i as f32, hi: f32::NAN, tight: i % 2 == 0 }], ..Sign::default() }, total: i, good: true, wide: false, price: Verdict { div: 2.0, lo: 1.5, hi: 3.0, conf: 1, stale: i % 3 == 0, ..Verdict::default() } }); }
+        let a = pack_asks(&s);
+        let t = read(&write(1, &[("model", M), ("freq", F), ("asks", &a)]), &db).unwrap().2;
+        assert!(t.len() == 50 && t.keep > crate::memory::FRESH && t.iter().zip(s.iter()).all(|(x, y)| x.ask.what == y.ask.what && x.ask.nums[0].lo == y.ask.nums[0].lo && x.price.stale == y.price.stale && x.total == y.total));
+        assert!(read(&write(1, &[("model", M), ("freq", F), ("asks", &a[..a.len() / 2])]), &db).unwrap().2.is_empty());
     }
 }

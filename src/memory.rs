@@ -23,7 +23,19 @@ impl PartialEq for Sign { fn eq(&self, o: &Sign) -> bool { self.near(o) == Some(
 
 impl Sign {
     pub fn read(league: &str, body: &str) -> Option<Sign> {
-        let j = J::parse(body)?;
+        // До версии 1.1.5 у двух модов табличек число уходило с лишним минусом, и находились вещи с любым роллом.
+        // Поэтому и читаем такие поиски как «от худшего ролла»: 10 у Effectiveness и 15 у Verisium.
+        let mut fixed = String::new();
+        for (id, low) in [("stat_2065500219", "10"), ("stat_3520418269", "15")] {
+            let bad = format!("{id}\",\"value\":{{\"min\":-");
+            while let Some(i) = (if fixed.is_empty() { body } else { &fixed }).find(&bad) {
+                if fixed.is_empty() { fixed = body.to_string(); }
+                let a = i + bad.len() - 1;
+                let n = 1 + fixed[a + 1..].bytes().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+                fixed.replace_range(a..a + n, low);
+            }
+        }
+        let j = J::parse(if fixed.is_empty() { body } else { &fixed })?;
         let q = j.get("query");
         if q.is_null() { return None; }
         let mut what: Vec<String> = vec![league.into(), format!("s={}", q.get("status").get("option").str())];
@@ -79,8 +91,10 @@ pub struct Note { /// Секунды от начала эпохи
     pub good: bool, /// Числа ослабляла программа, а не игрок
     pub wide: bool }
 
-#[derive(Debug, Clone, Default)]
-pub struct Memory { notes: Vec<Note> }
+#[derive(Debug, Clone)]
+pub struct Memory { notes: Vec<Note>, /// Сколько секунд цена ещё о чём-то говорит
+    pub keep: u64 }
+impl Default for Memory { fn default() -> Self { Memory { notes: Vec::new(), keep: FRESH } } }
 
 const KEEP: usize = 1500;
 /// Дольше трёх суток цена уже ни о чём не говорит
@@ -94,13 +108,15 @@ impl Memory {
         if self.notes.len() > KEEP { self.notes.remove(0); }
     }
     pub fn clear(&mut self) { self.notes.clear(); }
+    /// Сразу много записей, уже без повторов: таблица из базы цен.
+    pub fn fill(&mut self, n: Vec<Note>) { self.notes = n; }
     pub fn len(&self) -> usize { self.notes.len() }
     pub fn is_empty(&self) -> bool { self.notes.is_empty() }
     /// Самый подходящий прежний поиск с такими же модами: свежий важнее, но и числа должны быть ближе. Время - в секундах.
     pub fn find(&self, ask: &Sign, now: u64) -> Option<&Note> {
         let mut best: Option<(f32, &Note)> = None;
         // запись «из будущего» - сбитые часы: свежей её не считаем
-        for n in self.notes.iter().filter(|n| n.good && n.time <= now + 600 && now.saturating_sub(n.time) < FRESH) {
+        for n in self.notes.iter().filter(|n| n.good && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep) {
             let Some(d) = n.ask.near(ask) else { continue };
             // 5% разницы в числах - всё равно что три часа возраста
             let cost = now.saturating_sub(n.time) as f32 / 3600.0 + d * 60.0;
@@ -108,10 +124,37 @@ impl Memory {
         }
         best.map(|b| b.1)
     }
-    /// Прежние поиски, все моды которых есть и на этой вещи, от новых к старым. `ids` - номера всех её строк.
-    pub fn fits<'a>(&'a self, ids: &'a [u32], now: u64) -> impl Iterator<Item = &'a Note> {
-        self.notes.iter().rev().filter(move |n| n.good && !n.ask.partial && n.time <= now + 600 && now.saturating_sub(n.time) < FRESH && !n.ask.nums.is_empty() && n.ask.nums.iter().all(|q| ids.contains(&q.id)))
+    /// Поиски, под которые вещь подходит целиком: все их моды на ней есть, и числа не хуже. `rows` - номер строки, её число и правда ли,
+    /// что меньше - лучше. Вещь стоит не меньше, чем нашлось по любому из таких поисков.
+    pub fn met<'a>(&'a self, rows: &'a [(u32, Option<f32>, bool)], now: u64) -> impl Iterator<Item = &'a Note> {
+        self.notes.iter().rev().filter(move |n| n.good && !n.ask.partial && !n.ask.nums.is_empty() && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep && n.ask.nums.iter().all(|q| {
+            rows.iter().any(|r| r.0 == q.id && match r.1 {
+                None => q.lo.is_nan() && q.hi.is_nan(),
+                // семь сотых - это округления и «почти тот же ролл»
+                Some(v) if r.2 => q.hi.is_nan() || v <= q.hi + q.hi.abs() * 0.07,
+                Some(v) => q.lo.is_nan() || v >= q.lo - q.lo.abs() * 0.07,
+            })
+        }))
     }
+    /// Поиск по тем же модам, но с числами не строже нынешних: его цена - нижняя. Из нескольких берём самый близкий по числам.
+    /// Второе значение - заметно ли слабее были числа.
+    pub fn below(&self, ask: &Sign, now: u64) -> Option<(&Note, bool)> {
+        let mut best: Option<(f32, &Note)> = None;
+        for n in self.notes.iter().filter(|n| n.good && n.ask.what == ask.what && !n.ask.partial && !ask.partial && n.ask.nums.len() == ask.nums.len() && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep) {
+            let mut near = 1.0f32;
+            let fits = n.ask.nums.iter().zip(&ask.nums).all(|(q, a)| {
+                if q.id != a.id || q.lo.is_nan() != a.lo.is_nan() || q.hi.is_nan() != a.hi.is_nan() { return false; }
+                if !a.lo.is_nan() { let r = q.lo / a.lo; if a.lo > 0.0 { if !(0.5..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.lo != a.lo { return false; } }
+                if !a.hi.is_nan() { let r = a.hi / q.hi; if a.hi > 0.0 { if !(0.5..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.hi != a.hi { return false; } }
+                true
+            });
+            // десятая доля разницы в числах - всё равно что сутки возраста
+            let score = near.min(1.0) - now.saturating_sub(n.time) as f32 / 864_000.0;
+            if fits && best.map_or(true, |b| score >= b.0) { best = Some((score, n)); }
+        }
+        best.map(|b| { let n = b.1; (n, n.ask.nums.iter().zip(&ask.nums).any(|(q, a)| q.lo < a.lo * 0.87 || a.hi < q.hi * 0.87)) })
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Note> { self.notes.iter() }
     /// Последний поиск ровно этой же вещи.
     pub fn same_item(&self, text: &str) -> Option<&Note> { let h = hash(text); self.notes.iter().rev().find(|n| n.text == h) }
 }
