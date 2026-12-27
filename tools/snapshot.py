@@ -284,15 +284,21 @@ class Tablets(Seen):
         self.mods = tablet_mods(d)
         # что нашёл хозяин: по его ценам видно, с каких модов начинать
         self.hint = collections.defaultdict(float)
+        # виды табличек, которые люди проверяют, и моды, что встречались там в дорогих наборах, - в начало очереди
+        self.asked, self.liked = collections.Counter(), collections.defaultdict(set)
         for x in shared(os.path.join(d, 'shared.jsonl'), league):
-            if not x['own'] or x['cat'] != 'map.tablet' or x['p'][3] < 1: continue
+            if x['cat'] != 'map.tablet': continue
             q = json.loads(x['body'])['query']
+            if time.time() - x['time'] < 5 * 86400: self.asked[q.get('type')] += 1
+            if not x['own'] or x['p'][3] < 1 or x['total'] >= CAP: continue
             ks = [(f['id'], (f.get('value') or {}).get('min')) for g in q['stats'] for f in g['filters'] if f['id'].startswith('explicit.')]
             # до версии 1.1.5 у части модов число уходило с минусом
             ks = [(i, v and abs(v)) for i, v in ks]
             # «2 духа» и «1 дух» - разные моды, а проценты сводим к худшему роллу
             ks = tuple(sorted(((i, v if v is None or v <= 5 else min((w for j, w in self.mods.get(q.get('type'), {}) if j == i and w), default=v)) for i, v in ks), key=str))
             if len(ks) <= 2: self.hint[q.get('type'), ks] = x['price']
+            # у пары видно и так, кто из двоих чего стоит; а раз дорога тройка, проверить надо каждый её мод
+            elif x['price'] >= 3: self.liked[q.get('type')] |= set(ks)
 
     def price(self, base, ks):
         x = self.seen.get((base, ks))
@@ -303,8 +309,9 @@ class Tablets(Seen):
         дорогими в паре, их же тройки и хорошие роллы, и только потом остальные пары."""
         out = []
         key = lambda *a: tuple(sorted(a, key=str))
-        for n, base in enumerate(BASES):
-            ms, k = self.mods.get(base) or {}, 1.0 if n == 0 else 0.6
+        for base in BASES:
+            n = self.asked[base]
+            ms, k = self.mods.get(base) or {}, 1.0 if n and n == max(self.asked.values()) else 0.95 if n else 0.5
             fits = lambda ks: len({i for i, _ in ks}) == len(ks) and all(sum(1 for q in ks if ms[q][0] == g) <= 2 for g in 'PS')
             def ask(ks, w, keep):
                 old = self.seen.get((base, ks))
@@ -313,7 +320,7 @@ class Tablets(Seen):
             pairs = [(key(a, b), self.price(base, key(a, b))) for a, b in itertools.combinations(ms, 2) if fits((a, b))]
             # пара дороже своих половин в полтора раза: оба мода что-то значат
             top = {ks: p for ks, p in pairs if p >= 1.5 * max(0.3, one[ks[0]], one[ks[1]])}
-            good = {q for ks in top for q in ks}
+            good = {q for ks in top for q in ks} | (self.liked[base] & set(ms))
             for a in ms: ask(key(a), 10, 72)
             for ks, p in pairs:
                 a, b = ks
