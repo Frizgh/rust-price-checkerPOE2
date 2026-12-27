@@ -7,7 +7,7 @@
 Закрытый ключ лежит вне проекта: ~/.config/pricecheck/release.pem. Без него выпустить обновление нельзя, поэтому его надо беречь:
 потеряется - программы у людей перестанут обновляться сами, утечёт - кто угодно сможет подписать чужую сборку.
 """
-import hashlib, os, re, subprocess, sys, tempfile
+import hashlib, os, re, subprocess, sys, tempfile, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEY = os.path.expanduser('~/.config/pricecheck/release.pem')
@@ -70,7 +70,16 @@ def base_lines(i, f, base_url):
     return [f'base={i}', f'base_url={base_url}/{os.path.basename(f)}', f'base_size={len(d)}', f'base_sha256={hashlib.sha256(d).hexdigest()}']
 
 
-def feed(version, exe, base_url, share='', base=None):
+def carry():
+    """Строки о базе цен из нынешней сводки. Ссылка на файл прошлого выпуска остаётся рабочей, и нет минут, когда новая программа уже вышла,
+    а базы к ней ещё нет."""
+    try:
+        with urllib.request.urlopen(HOME + '/releases/latest/download/feed.txt', timeout=30) as x: t = x.read().decode()
+    except OSError as e: print('прежняя сводка не прочиталась, выпуск будет без базы:', e, file=sys.stderr); return []
+    return [l for l in t.splitlines() if l.startswith('base')] if check(t) else []
+
+
+def feed(version, exe, base_url, share='', base=None, keep=()):
     need(re.fullmatch(r'\d+\.\d+\.\d+', version), 'версия должна быть вида 1.2.3')
     for u in (base_url, share, os.path.basename(exe)): need(re.fullmatch(r'[\w./:-]*', u, re.A), 'лишние знаки в адресе: ' + u)
     b = open(exe, 'rb').read()
@@ -79,7 +88,7 @@ def feed(version, exe, base_url, share='', base=None):
     need(f'FileVersion\0{version}\0'.encode('utf-16-le') in b.replace('FileVersion\0\0'.encode('utf-16-le'), 'FileVersion\0'.encode('utf-16-le')), f'в файле нет версии {version}')
     t = f'PriceCheck feed 1\nversion={version}\nexe_url={base_url}/{os.path.basename(exe)}\nexe_size={len(b)}\nexe_sha256={hashlib.sha256(b).hexdigest()}\n'
     if share: t += f'share={share}\n'
-    if base: t += '\n'.join(base_lines(*base, base_url)) + '\n'
+    if base or keep: t += '\n'.join(base_lines(*base, base_url) if base else keep) + '\n'
     t += f'sig={sign(t)}\n'
     need(check(t), 'подпись не сходится с ключом, вшитым в программу')
     return t
@@ -88,7 +97,8 @@ def feed(version, exe, base_url, share='', base=None):
 if __name__ == '__main__':
     a = sys.argv[1:]
     if len(a) >= 4 and a[0] == 'feed':
-        t = feed(a[2], a[3], len(a) > 4 and a[4] or f'{HOME}/releases/download/v{a[2]}', a[5] if len(a) > 5 else '')
+        own = len(a) > 4 and a[4]
+        t = feed(a[2], a[3], own or f'{HOME}/releases/download/v{a[2]}', a[5] if len(a) > 5 else '', keep=() if own else carry())
         open(os.path.join(a[1], 'feed.txt'), 'w', encoding='utf-8', newline='\n').write(t)
         print(t)
     elif len(a) == 2 and a[0] == 'check':
