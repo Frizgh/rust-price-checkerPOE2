@@ -192,6 +192,9 @@ impl App {
             // свой поиск при почти равной цене важнее; в таблице одному-двум лотам не верим
             for n in m.met(&have, now).filter(|n| (own || n.price.conf > 0) && n.ask.nums.iter().any(|q| real.contains(&q.id))) { all.push((n.price.div * if own { 1.15 } else { 1.0 }, n)); }
         }
+        // У карт своей оценки нет, но что делает их цену, известно: без этих чисел прежний поиск говорит о другой, дешёвой карте.
+        let map = it.category(&self.db) == "map.waystone";
+        let main = |a: &rows::Row| map && match a.label.as_str() { "Monster Effectiveness" => a.val >= Some(26.0), "Monster Rarity" => a.val >= Some(36.0), "Modifiers" => a.val >= Some(8.0), _ => false };
         // от дорогих к дешёвым; первый, что подошёл и по базе, редкости и настройкам списка, и есть ответ
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (_, n) in all.into_iter().take(120) {
@@ -200,6 +203,7 @@ impl App {
             // На вещи есть ещё и дорогой мод, а тот поиск был без него. Если его цена и так не ниже оценки всей вещи - годится,
             // иначе она занижена, и лучше предложить полный набор. Мод, который игрок на таких вещах снимает сам, не в счёт.
             let dear = |a: &rows::Row| matches!(a.q, Q::Stat(_) | Q::Num(..)) && !a.covered && !a.hidden && (a.on && a.mult > 1.3 || a.mult > 2.5 && memory::key(a, &self.db).map_or(true, |k| self.taste.score(&kind, &k) > -memory::SURE));
+            if r.list.iter().zip(&q.list).any(|(a, b)| !b.on && main(a)) { continue; }
             let lost = r.list.iter().zip(&q.list).any(|(a, b)| !b.on && !(a.alt && a.stat == b.stat && q.list.iter().any(|x| x.on && x.stat == a.stat)) && dear(a));
             if lost && guess.map_or(true, |g| n.price.div < g * 0.8) { continue; }
             let Some(s) = Sign::read(&self.cfg.league, &trade::query(it, &q, &self.db, o, 0)) else { continue };
@@ -1904,6 +1908,20 @@ mod tests {
             a.on_item(&map.replace("Tranquil", "Other").replace("(Tier 15)", tier), T0 + 60_000);
             assert_eq!(a.view.as_ref().unwrap().known.is_some(), same, "{tier}");
         }
+        // те же карты по таблице из базы цен: порча и редкость в ней не записаны, но подходящий набор всё равно находится
+        let mut c = app();
+        c.table.keep = 8 * 86_400;
+        c.table.fill(a.memory.iter().map(|n| Note { ask: Sign { flags: Vec::new(), ..n.ask.clone() }, ..n.clone() }).collect());
+        let better = |name: &str, eff: &str, rare: &str| map.replace("Tranquil", name).replace("Monster Effectiveness: +26%", eff).replace("Monster Rarity: +19%", rare);
+        c.on_item(&better("Table", "Monster Effectiveness: +31%", "Monster Rarity: +19%"), T0 + 90_000);
+        let v = c.view.as_ref().unwrap();
+        assert!(v.known.map_or(false, |k| k.2 == TABLE) && v.least && v.rows.list[at(&c, "Modifiers")].on);
+        // а карта, у которой решающие числа намного лучше или есть ещё одно, которого в поиске не было, стоит других денег
+        for t in [better("Strong", "Monster Effectiveness: +45%", "Monster Rarity: +19%"), better("Both", "Monster Effectiveness: +26%", "Monster Rarity: +41%")] {
+            c.hide();
+            c.on_item(&t, T0 + 95_000);
+            assert!(c.view.as_ref().unwrap().known.is_none());
+        }
         // шесть модов - обычная карта: число показываем, но само оно не отмечено, и цена карты с восемью модами ей не достаётся
         let six: String = { let p: Vec<&str> = map.split("{ Suffix").collect(); format!("{}{{ Suffix{}{{ Suffix{}", p[0], p[1], p[4]) };
         let mut b = app();
@@ -1939,7 +1957,9 @@ mod tests {
         let note = |mods: &[(&str, f32)], div: f32, total: u32, ago: u64, conf: u8| {
             let f: Vec<String> = std::iter::once("{\"id\":\"pseudo.pseudo_number_of_uses_remaining\",\"value\":{\"min\":10}}".to_string()).chain(mods.iter().map(|m| format!("{{\"id\":\"{}\",\"value\":{{\"min\":{}}}}}", id(m.0), m.1))).collect();
             let body = format!("{{\"query\":{{\"status\":{{\"option\":\"securable\"}},\"type\":\"Overseer Tablet\",\"stats\":[{{\"type\":\"and\",\"filters\":[{}]}}],\"filters\":{{\"type_filters\":{{\"filters\":{{\"rarity\":{{\"option\":\"rare\"}}}}}},\"misc_filters\":{{\"filters\":{{\"corrupted\":{{\"option\":\"false\"}},\"mirrored\":{{\"option\":\"false\"}},\"sanctified\":{{\"option\":\"false\"}}}}}}}}}},\"sort\":{{\"price\":\"asc\"}}}}", f.join(","));
-            Note { time: T0 / 1000 - ago, text: 0, ask: Sign::read(LEAGUE, &body).unwrap(), price: trade::Verdict { div, lo: div * 0.9, hi: div * 1.2, conf, quick: div * 0.87, ..trade::Verdict::default() }, total, good: true, wide: false }
+            // как в настоящей базе: условия без чисел туда не пишутся
+            let ask = Sign { flags: Vec::new(), ..Sign::read(LEAGUE, &body).unwrap() };
+            Note { time: T0 / 1000 - ago, text: 0, ask, price: trade::Verdict { div, lo: div * 0.9, hi: div * 1.2, conf, quick: div * 0.87, ..trade::Verdict::default() }, total, good: true, wide: false }
         };
         a.table.keep = 8 * 86_400;
         a.table.fill(vec![note(&[("spirits", 2.0)], 1.0, 2000, 4000, 2), note(&[("spirits", 2.0), ("gold", 20.0)], 1.4, 300, 4000, 2), note(&[("spirits", 2.0), ("rare", 25.0)], 9.5, 240, 100_000, 2), note(&[("gold", 20.0), ("ess", 70.0)], 500.0, 1, 4000, 0), note(&[("rare", 60.0), ("ess", 70.0)], 80.0, 30, 4000, 2)]);

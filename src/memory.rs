@@ -17,6 +17,11 @@ const TIER: u32 = hash("map_filters.map_tier");
 const GEM: u32 = hash("misc_filters.gem_level");
 const AREA: u32 = hash("misc_filters.area_level");
 fn exact(id: u32) -> bool { matches!(id, TIER | GEM | AREA) }
+/// Числа, которые делают цену карты: Monster Effectiveness и Monster Rarity. Поиск с 13 ничего не говорит о карте с 45: цена растёт в десятки раз.
+const EFF: u32 = hash("map_filters.map_magic_monsters");
+const RARE: u32 = hash("map_filters.map_rare_monsters");
+/// Во сколько раз слабее могло быть число в прежнем поиске, чтобы его цена ещё о чём-то говорила.
+fn slack(id: u32) -> f32 { if matches!(id, EFF | RARE) { 0.74 } else { 0.5 } }
 fn same(a: f32, b: f32) -> bool { a == b || a.is_nan() && b.is_nan() }
 
 /// Вопрос к трейду без оформления: что ищем (вид, база, редкость, настройки списка) и какие числа требуем.
@@ -142,6 +147,7 @@ impl Memory {
             rows.iter().any(|r| r.0 == q.id && match r.1 {
                 None => q.lo.is_nan() && q.hi.is_nan(),
                 // семь сотых - это округления и «почти тот же ролл»
+                Some(v) if matches!(q.id, EFF | RARE) && q.lo < v * slack(q.id) => false,
                 Some(v) => { let k = if exact(q.id) { 0.0 } else { 0.07 }; (q.lo.is_nan() || v >= q.lo - q.lo.abs() * k) && (q.hi.is_nan() || v <= q.hi + q.hi.abs() * k) }
             })
         }))
@@ -154,7 +160,7 @@ impl Memory {
             let mut near = 1.0f32;
             let fits = n.ask.nums.iter().zip(&ask.nums).all(|(q, a)| {
                 if q.id != a.id || q.lo.is_nan() != a.lo.is_nan() || q.hi.is_nan() != a.hi.is_nan() || exact(q.id) && !(same(q.lo, a.lo) && same(q.hi, a.hi)) { return false; }
-                if !a.lo.is_nan() { let r = q.lo / a.lo; if a.lo > 0.0 { if !(0.5..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.lo != a.lo { return false; } }
+                if !a.lo.is_nan() { let r = q.lo / a.lo; if a.lo > 0.0 { if !(slack(q.id)..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.lo != a.lo { return false; } }
                 if !a.hi.is_nan() { let r = a.hi / q.hi; if a.hi > 0.0 { if !(0.5..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.hi != a.hi { return false; } }
                 true
             });
@@ -231,13 +237,16 @@ pub fn id(x: &Row) -> Option<String> { match &x.q { Q::Num(g, k) => Some(format!
 pub fn put_back(r: &mut Rows, ask: &Sign, nums: bool) {
     let at = |id: &str| ask.nums.iter().find(|n| n.id == hash(id));
     let flag = |id: &str| ask.flags.contains(&hash(id));
-    r.name_on = flag("name"); r.base_on = flag("type");
+    // В таблице из базы цен условий без чисел нет, только общий отпечаток вопроса. Тогда редкость, базу и «без порчи» оставляем как в окне:
+    // так и спрашивает сборщик, а если вопрос был другим, отпечаток не сойдётся.
+    let known = !ask.flags.is_empty();
+    if known { r.name_on = flag("name"); r.base_on = flag("type"); }
     for x in r.list.iter_mut() {
         let id = match &x.q {
             Q::Num(g, k) => format!("{g}.{k}"),
             Q::Stat(ids) if !ids.is_empty() => ids.join("|"),
-            Q::Modifiable => { x.on = flag("misc_filters.mirrored"); continue }
-            Q::Opt(g, k, _) => { x.on = flag(&format!("{g}.{k}")); continue }
+            Q::Modifiable => { if known { x.on = flag("misc_filters.mirrored"); } continue }
+            Q::Opt(g, k, _) => { if known { x.on = flag(&format!("{g}.{k}")); } continue }
             _ => continue,
         };
         let Some(n) = at(&id) else { x.on = false; continue };
