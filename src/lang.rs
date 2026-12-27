@@ -129,6 +129,7 @@ words! {
     ask_share: "Общая база: вы делитесь проверками и видите цены, которые нашли другие. Уходят вещь, моды и лоты. Ник и аккаунт не уходят", "Common base: share your checks and see prices others have found. The item, mods and listings are sent, never your name or account";
     ask_yes: "Делиться", "Share";
     ask_no: "Нет", "No";
+    more_mods: "На вещи есть и другие ценные моды: может стоить дороже", "The item has other valuable mods: may be worth more";
     by_common: "Цена из общей базы: такие же моды", "Price from the common base: same mods";
     s_update: "Обновлять программу самой", "Update automatically";
     version: "Версия", "Version";

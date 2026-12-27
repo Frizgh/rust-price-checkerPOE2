@@ -63,7 +63,8 @@ pub struct View {
     pub craft: bool, /// Сколько лотов найдёт поиск по прикидке (log10); видно до запроса
     pub expect: Option<f32>, /// Что было выбрано, когда окно открылось или после прошлого поиска; игрок уже искал; поиск ничего не нашёл
     pub auto: Vec<bool>, /// Что предложила программа: с этим сравнивает общая база
-    pub offer: Vec<bool>, pub auto_base: bool, pub noted: bool, pub empty: bool, /// Цена из прежнего поиска по этим же модам, сколько минут назад он был и сколько людей её нашли; 0 - вы сами
+    pub offer: Vec<bool>, /// Известная цена - нижняя: на вещи есть ценные моды, которых в том поиске не было
+    pub least: bool, pub auto_base: bool, pub noted: bool, pub empty: bool, /// Цена из прежнего поиска по этим же модам, сколько минут назад он был и сколько людей её нашли; 0 - вы сами
     pub known: Option<(Verdict, u32, u32)>,
     pub opts: Opts, pub menu: Option<u8>, pub edit: Option<Edit>, pub hover: Act, pub fly: bool, pub scroll: f32, pub league: String, pub leagues: Vec<String>, pub lang: Lang,
     /// Экзалтов и хаосов в одном дивайне
@@ -453,11 +454,12 @@ impl View {
             p.center(Font::Ui, 12.0, W_MAIN / 2.0, y + 9.0, DIM, &s); y += 19.0;
         } else if let Some((k, age, people)) = &self.known {
             // такое вы уже искали: настоящая цена вместо догадки, а сколько ей времени - рядом
-            y = self.three(p, y, [(W::fast, k.quick), (W::market, k.div), (W::slow, k.hi.max(k.div))], false);
+            y = self.three(p, y, [(W::fast, k.quick), (W::market, k.div), (W::slow, k.hi.max(k.div))], self.least);
             let conf = if *age > 2160 { 0 } else if *age > 720 { k.conf.min(1) } else { k.conf };
             let when = format!("{} {}", self.ago(*age as i64), t(l, W::ago));
             y = self.trust(p, y, conf, &if *people > 0 { format!("{}, {when}", players(l, *people)) } else { when });
             if k.stale { note.push((ORANGE, t(l, W::stale).to_string())); }
+            if self.least { note.push((ORANGE, t(l, W::more_mods).to_string())); }
         } else if let Some(q) = &self.quote {
             y = self.one(p, y, q.div);
             let ch = format!("{}{:.0}%", if q.change >= 0.0 { "+" } else { "" }, q.change);

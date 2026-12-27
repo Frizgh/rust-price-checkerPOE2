@@ -90,6 +90,8 @@ impl Common {
         }
         if self.notes.len() > 2000 { self.notes.drain(..500); }
     }
+    /// Сколько лотов нашли по этому вопросу в последний раз.
+    pub fn total(&self, s: &Sign) -> u32 { let k = kind(s); self.notes.iter().filter(|n| n.1 == k && n.2.ask.what == s.what).max_by_key(|n| n.2.time).map_or(0, |n| n.2.total) }
     /// Цена от других: самый свежий и близкий ответ, сколько ему секунд и сколько разных людей с ним согласны.
     /// Одному человеку верим наполовину: ошибиться или обмануть он может, а двое разных - уже вряд ли.
     pub fn find(&self, s: &Sign, now: u64) -> Option<(Verdict, u64, u32)> {

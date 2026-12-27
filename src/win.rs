@@ -278,7 +278,8 @@ struct Got { hand: bool, ok: bool, /// Чем кончилось: для жур�
     why: String, version: String, /// Адрес общей базы из сводки
     hub: String, /// Новая база цен, уже сверенная с подписанной сводкой
     base: Option<Vec<u8>>, fresh: Option<Fresh>, /// Новая версия есть, но папка с программой закрыта для записи
-    stuck: bool }
+    stuck: bool, /// GitHub ответил сводкой прошлого выпуска
+    late: bool }
 static GOT: std::sync::Mutex<Option<Got>> = std::sync::Mutex::new(None);
 static ASKING: AtomicBool = AtomicBool::new(false);
 /// Замок «программа уже запущена»: на время замены его отпускаем.
@@ -311,13 +312,15 @@ fn feed() -> (String, String) {
 }
 /// В отдельном потоке: читает сводку и, если версия новее, скачивает её рядом с настройками. Всё сверяется с подписью и отпечатком.
 fn look_for_update(dir: &Path, bad: &str, hand: bool, base: u32, nobase: u32) -> Got {
-    let mut g = Got { hand, ok: false, why: String::new(), version: String::new(), hub: String::new(), base: None, fresh: None, stuck: false };
+    let mut g = Got { hand, ok: false, why: String::new(), version: String::new(), hub: String::new(), base: None, fresh: None, stuck: false, late: false };
     let (url, from) = feed();
     let (code, _, b) = fetch(&url, None, 64 << 10);
     if code != 200 { g.why = format!("сводка: ответ {code}"); return g; }
     let Some(f) = String::from_utf8(b).ok().and_then(|t| update::read(&t, &from, &signed)) else { g.why = "сводка: подпись не сошлась".into(); return g };
-    g.ok = true;
     g.why = format!("последняя версия {}", f.version);
+    // Первые минуты после выпуска GitHub вразнобой отдаёт и прошлую сводку. Она старее нас самих, верить ей нельзя: спросим чуть позже.
+    if update::newer(VERSION, &f.version) { g.why += ": сводка запаздывает"; g.late = true; return g; }
+    g.ok = true;
     g.version = f.version.clone();
     g.hub = f.share.clone();
     if let Some((id, e)) = f.base.as_ref().filter(|b| b.0 > base && b.0 != nobase && b.1.size <= pricecheck::base::MOST) {
@@ -721,7 +724,8 @@ impl Shell {
         if g.ok { self.fails = 0; if g.hub.is_empty() || hub_ok(&g.hub) { let c = self.app.set_hub(&g.hub); self.run(c); } } else {
             self.fails += 1;
             self.app.update_failed(now());
-            if self.fails <= 2 && !g.hand { unsafe { SetTimer(self.main, T_AGAIN, if self.fails == 1 { 20_000 } else { 60_000 }, None); } }
+            // запоздавшая сводка обычно меняется минуты за три, поэтому для неё попыток больше
+            if self.fails <= if g.late { 6 } else { 2 } { unsafe { SetTimer(self.main, T_AGAIN, if self.fails == 1 { 20_000 } else { 60_000 }, None); } }
         }
         let ru = self.app.cfg.lang == Lang::Ru;
         if g.hand {
@@ -729,6 +733,7 @@ impl Shell {
                 (None, true, true) if g.stuck => format!("Вышла версия {}, но в эту папку программа записать не может", g.version), (None, true, false) if g.stuck => format!("Version {} is out, but this folder is read-only", g.version),
                 (Some(f), _, true) => format!("Ставлю версию {}, это пара секунд", f.version), (Some(f), _, false) => format!("Installing {}, a couple of seconds", f.version),
                 (None, true, true) => format!("У вас последняя версия: {VERSION}"), (None, true, false) => format!("You have the latest version: {VERSION}"),
+                (None, false, true) if g.late => format!("У вас самая новая версия: {VERSION}"), (None, false, false) if g.late => format!("You have the latest version: {VERSION}"),
                 (None, false, true) => "Не получилось: нет связи с GitHub".into(), (None, false, false) => "GitHub is unreachable".into(),
             };
             self.balloon(&s);

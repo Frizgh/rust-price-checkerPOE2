@@ -101,10 +101,13 @@ impl App {
             search: Limiter::new("5:10:60,15:60:300,30:300:1800"), fetch: Limiter::new("12:4:10,16:12:300,50:300:300"), queue: Vec::new(), running: Vec::new(), next_id: 1, gen: 0, cache: Vec::new(), relax: 0, asked_leagues: false, extra: Vec::new(), stats_try: 0, asked: None, memory: Memory::default(), taste: Taste::default(), others: Taste::default(), base: 0, clock: 0, update_at: 0, strip: Strip::None, common: Common::default(), seed: 0, held: Vec::new(), hub_until: 0, db }
     }
 
+    /// Пора ли спросить, делиться ли проверками: база работает, а ответа ещё не было.
+    fn asking(&self) -> bool { self.cfg.share == 0 && !self.cfg.hub.is_empty() && !matches!(self.strip, Strip::Manual(_)) }
+
     fn blank(&self, page: Page) -> View {
-        // о согласии спрашиваем, только когда общая база работает и других новостей нет
-        let strip = if self.strip == Strip::None && self.cfg.share == 0 && !self.cfg.hub.is_empty() { Strip::Ask } else { self.strip.clone() };
-        View { page, strip, item: Item::default(), rows: Rows { list: Vec::new(), base_on: false, name_on: false }, mode: 0, show_hidden: false, est_open: self.cfg.side, guess: None, learned: false, quote: None, waiting: false, candidates: Vec::new(), verdict: None, verdict_age: None, phase: Phase::Idle, total: 0, lots: Vec::new(), miss: 0, widened: false, ban: false, crowd: false, left: 9, relax: self.cfg.relax, can_drop: false, loose: false, craft: false, expect: None, auto: Vec::new(), offer: Vec::new(), auto_base: false, noted: false, empty: false, known: None,
+        // вопрос о согласии важнее новости: пока на него не ответили, общая база не работает
+        let strip = if self.asking() { Strip::Ask } else { self.strip.clone() };
+        View { page, strip, item: Item::default(), rows: Rows { list: Vec::new(), base_on: false, name_on: false }, mode: 0, show_hidden: false, est_open: self.cfg.side, guess: None, learned: false, quote: None, waiting: false, candidates: Vec::new(), verdict: None, verdict_age: None, phase: Phase::Idle, total: 0, lots: Vec::new(), miss: 0, widened: false, ban: false, crowd: false, left: 9, relax: self.cfg.relax, can_drop: false, loose: false, craft: false, expect: None, auto: Vec::new(), offer: Vec::new(), least: false, auto_base: false, noted: false, empty: false, known: None,
             opts: self.cfg.opts, menu: None, edit: None, hover: Act::None, fly: false, scroll: 0.0, league: self.cfg.league.clone(), leagues: self.leagues.clone(), lang: self.cfg.lang, ex: self.ninja.ex, chaos: self.ninja.chaos, settings: self.settings(false), history: Vec::new(), copied: false, hist_scroll: 0.0, side: self.side, panels: Vec::new(), item_height: 0.0, est_height: 0.0, side_height: 0.0, max_h: 900.0 }
     }
     fn settings(&self, waiting: bool) -> Settings { Settings { key: self.cfg.key.clone(), waiting_key: waiting, mini: self.cfg.mini.clone(), auto: self.cfg.auto, scale: self.cfg.scale, autostart: self.cfg.autostart, restore: self.cfg.restore, focus: self.cfg.focus, update: self.cfg.update, share: (!self.cfg.hub.is_empty()).then_some(self.cfg.share == 1), lang: self.cfg.lang } }
@@ -406,11 +409,12 @@ impl App {
                                 let esc = |s: &str| s.replace('\\', "\\\\").replace('\t', "\\t").replace('\r', "").replace('\n', "\\n");
                                 check = format!("{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", now / 1000, ask.league, r.div, r.lo, r.hi, r.conf, v.total, v.miss, v.widened as u8, v.loose as u8, ask.body, esc(&self.text), r.stale as u8);
                                 // и в память: в следующий раз на те же моды ответим без запроса
-                                if let Some(s) = Sign::read(&ask.league, &ask.body) { self.memory.add(Note { time: now / 1000, text: hash(&self.text), ask: s, price: *r, total: v.total, good: !v.loose && v.miss == 0, wide: v.widened }); }
+                                if let Some(s) = Sign::read(&ask.league, &ask.body) { self.memory.add(Note { time: now / 1000, text: hash(&self.text), ask: s, price: *r, total: v.total, good: v.miss == 0, wide: v.widened }); }
                                 if self.cfg.share == 1 && !self.cfg.hub.is_empty() {
                                     if let Some(s) = Sign::read(&ask.league, &ask.body) {
                                         let choice: Vec<Choice> = v.rows.list.iter().enumerate().filter(|(i, _)| v.rows.shown(*i)).filter_map(|(i, x)| Some(Choice { key: memory::key(x, &self.db)?, auto: v.offer.get(i).copied().unwrap_or(false), on: x.on })).collect();
-                                        let good = !v.loose && v.miss == 0 && !v.widened && !s.partial;
+                                        // цена верна для этого набора модов, даже если на самой вещи есть и другие ценные: это проверит тот, кто её увидит
+                                        let good = v.miss == 0 && !v.widened && !s.partial;
                                         let one = share::check(now / 1000, &ask.league, &s, r, v.total, good, &self.text, &ask.body, &choice, &share::slim(body));
                                         self.send(share::parcel(&self.cfg.id, &[one]));
                                     }
@@ -551,7 +555,7 @@ impl App {
                 // сборки до утра 27.12.2026 сами выбирали моды иначе: по ним привычек игрока не узнать
                 if picks.is_none() && pick && p.time >= 1_798_358_400 && !it.unidentified { self.guess_choice(it, &ask); }
             }
-            self.memory.add(Note { time: p.time, text: hash(&p.text), ask, price: p.price(), total: p.total, good: !p.loose && p.miss == 0, wide: p.wide });
+            self.memory.add(Note { time: p.time, text: hash(&p.text), ask, price: p.price(), total: p.total, good: p.miss == 0, wide: p.wide });
         }
     }
     /// Чем прошлый поиск игрока отличался от того, что предложила бы программа: это и есть его привычки.
@@ -712,19 +716,24 @@ impl App {
         let known = v.item.rarity == Rarity::Rare && !v.item.unidentified && group_of(v.item.category(&self.db)).is_some();
         v.expect = if known { Some(rows::expect(&v.rows, &v.item, &self.db, self.model.look(&v.item, &self.db))) } else { None };
         // такое уже искали: прежний ответ показываем вместо догадки
-        v.known = if v.page == Page::Item && v.item.rarity != Rarity::Currency && (!self.memory.is_empty() || self.cfg.share == 1) {
+        let known = if v.page == Page::Item && v.item.rarity != Rarity::Currency && (!self.memory.is_empty() || self.cfg.share == 1) {
             let now = self.clock / 1000;
             Sign::read(&self.cfg.league, &trade::query(&v.item, &v.rows, &self.db, v.opts, 0)).and_then(|s| {
-                let own = self.memory.find(&s, now).map(|n| (n.price, (now.saturating_sub(n.time) / 60) as u32, 0));
+                let own = self.memory.find(&s, now).map(|n| (n.price, (now.saturating_sub(n.time) / 60) as u32, 0, n.total));
                 if self.cfg.share != 1 || self.cfg.hub.is_empty() { return own; }
+                let total = self.common.total(&s);
                 // свой поиск верим больше чужого, пока ему меньше двенадцати часов
                 if own.map_or(true, |o| o.1 > 720) && v.phase == Phase::Idle && self.common.need(&s, now) { self.queue.push(Job::Price(s.clone())); }
                 // одиночному ответу, который в десятки раз расходится со своей оценкой, не верим: так выглядит и ошибка, и обман
                 let odd = |p: f32| v.guess.as_ref().map_or(false, |g| !(0.04..=25.0).contains(&(p / g.div.max(1e-6))));
-                let all = self.common.find(&s, now).filter(|c| c.2 >= 3 || !odd(c.0.div)).map(|c| (c.0, (c.1 / 60) as u32, c.2));
+                let all = self.common.find(&s, now).filter(|c| c.2 >= 3 || !odd(c.0.div)).map(|c| (c.0, (c.1 / 60) as u32, c.2, total));
                 match (own, all) { (Some(o), Some(a)) if o.1 > 720 && a.1 + 180 < o.1 && a.2 >= 2 => Some(a), (Some(o), _) => Some(o), (None, a) => a }
             })
         } else { None };
+        // набор модов тот же, но на вещи есть и другие ценные, которых в нём нет: тогда это цена «от»
+        v.least = false;
+        let known = known.map(|k| { v.least = rows::refine(&mut v.rows.clone(), &v.item, &self.db, look(&self.model, &self.taste, &self.others, &v.item, &self.db), k.3); (k.0, k.1, k.2) });
+        v.known = known;
         // галочки поменяли: цена на экране относится к прежним. Для новых уже есть своя - показываем её
         if v.phase == Phase::Idle && v.known.is_some() { v.verdict = None; v.verdict_age = None; }
     }
@@ -779,6 +788,9 @@ impl App {
         // собранное для прежнего адреса новому не отдаём
         self.held.clear(); self.common.clear(); self.hub_until = 0;
         self.queue.retain(|j| !matches!(j, Job::Share(..) | Job::Price(_) | Job::Forget(_)));
+        // окно уже открыто - вопрос появится прямо в нём, а не при следующей вещи
+        let ask = self.asking();
+        if let Some(v) = self.view.as_mut() { if ask { v.strip = Strip::Ask; return vec![Cmd::Save(1), Cmd::Redraw]; } if v.strip == Strip::Ask { v.strip = Strip::None; } }
         vec![Cmd::Save(1)]
     }
     /// Проверки, накопленные до согласия: `checks` - файл проверок, `pages` - минута и ответ трейда с лотами из своей базы.
@@ -794,7 +806,7 @@ impl App {
             let Some(s) = Sign::read(p.league, p.body) else { continue };
             // лоты записаны той же минутой; если в неё попало две проверки, чьи они - уже не узнать
             let lots = if minutes.iter().filter(|m| **m == p.time / 60).count() == 1 && pages.iter().filter(|x| x.0 as u64 == p.time / 60).count() == 1 { pages.iter().position(|x| x.0 as u64 == p.time / 60).map_or(String::new(), |i| share::slim(&pages.swap_remove(i).1)) } else { String::new() };
-            let good = !p.loose && p.miss == 0 && !p.wide && !s.partial;
+            let good = p.miss == 0 && !p.wide && !s.partial;
             let one = share::check(p.time, p.league, &s, &p.price(), p.total, good, &p.text, p.body, &[], &lots);
             // посылки держим маленькими: часть провайдеров рвёт длинные передачи
             if size + one.len() > 12_000 && !pack.is_empty() { self.send(share::parcel(&self.cfg.id, &pack)); pack.clear(); size = 0; }
@@ -1689,7 +1701,11 @@ mod tests {
         let mut a = app();
         a.on_item(&tablet(33, GOLD), T0);
         assert_eq!(a.view.as_ref().unwrap().strip, Strip::None);
-        assert_eq!(a.set_hub("https://hub.example/v1"), vec![Cmd::Save(1)]);
+        // адрес базы пришёл, пока окно открыто: вопрос появляется сразу в нём, даже поверх новости об обновлении
+        a.view.as_mut().unwrap().strip = Strip::News;
+        assert_eq!(a.set_hub("https://hub.example/v1"), vec![Cmd::Save(1), Cmd::Redraw]);
+        assert_eq!(a.view.as_ref().unwrap().strip, Strip::Ask);
+        assert!(a.set_hub("https://hub.example/v1").is_empty());
         a.hide();
         for answer in [None, Some(false)] {
             let c = a.on_item(&tablet(33, GOLD), T0);
@@ -1823,6 +1839,27 @@ mod tests {
         // «забыть мои проверки» стирает и это
         b.act(Act::Set(9), T0);
         assert!(b.taste.map.is_empty() && b.memory.is_empty());
+    }
+
+    #[test]
+    fn wide_search_is_remembered_as_a_lower_bound() {
+        // скрин игрока: нашлось 119 лотов по 5-6 дивайнов с пометкой «слишком много», а при новом открытии снова догадка 3.2
+        let mut a = app();
+        let text = tablet(29, "54% increased Rarity of Items dropped by Map Bosses");
+        a.on_item(&text, T0);
+        // ищем по одному моду из нескольких ценных
+        for r in a.view.as_mut().unwrap().rows.list.iter_mut() { if matches!(r.q, Q::Stat(_)) && r.stat != u16::MAX - 10 { r.on = r.text.contains("Azmeri"); } }
+        let line = searched(&mut a, T0, 5.0, 2000);
+        assert!(a.view.as_ref().unwrap().loose, "лотов слишком много");
+        a.hide();
+        a.on_item(&text, T0 + 7_200_000);
+        let v = a.view.as_ref().unwrap();
+        assert!((5.0..5.3).contains(&v.known.expect("цену помним").0.div) && v.least, "но показываем её как «от»");
+        // и после перезапуска
+        let mut b = app();
+        b.relearn(&line, None);
+        b.on_item(&text, T0 + 7_200_000);
+        assert!(b.view.as_ref().unwrap().known.is_some() && b.view.as_ref().unwrap().least && b.learned.rec.is_empty(), "оценку по такой цене не учим");
     }
 
     #[test]
