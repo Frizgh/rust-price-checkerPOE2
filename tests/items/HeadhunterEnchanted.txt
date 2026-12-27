@@ -1,0 +1,32 @@
+Item Class: Belts
+Rarity: Unique
+Headhunter
+Heavy Belt
+--------
+Requires: Level 50
+--------
+Item Level: 81
+--------
+{ Enhancement }
+When stealing Periodically Enrages, instead gain a random Rare Monster Modifier for 20 seconds
+--------
+{ Implicit Modifier }
+27(20-30)% increased Stun Threshold
+{ Implicit Modifier — Charm }
+Has 2(1-2) Charm Slots
+--------
+{ Unique Modifier — Life }
++44(40-60) to maximum Life
+{ Unique Modifier — Attribute }
++17(10-20) to Strength
+{ Unique Modifier — Attribute }
++13(10-20) to Dexterity
+{ Unique Modifier }
+When you kill a Rare monster, you gain its Modifiers for 60 seconds
+--------
+"A man's soul rules from a cavern of bone, learns and
+judges through flesh-born windows. The heart is meat.
+The head is where the Man is."
+- Lavianga, Advisor to Kaom
+--------
+Corrupted

@@ -64,6 +64,20 @@ pub struct Line { pub text: String, pub nf: String, pub nums: Vec<Num> }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit { pub stat: u16, pub v: f32, pub lo: f32, pub hi: f32, pub has_value: bool, pub neg: bool }
 
+/// Зачарования Headhunter: «When stealing Periodically Enrages, instead gain a random…». На месте решётки у трейда не число,
+/// а название украденного мода монстра, и какое оно, он не различает. И «Greater Forgemark»: у трейда в скобках стоит вид вещи.
+fn worded(l: &Line, cat: &str) -> Option<Line> {
+    if l.nf.ends_with("forgemark") {
+        let kind = match cat.split('.').next()? { "armour" => "armour", "weapon" => "weapons", "accessory" => "jewellery", "jewel" => "jewel", _ => return None };
+        return Some(Line { text: l.text.clone(), nf: format!("{} ({kind})", l.nf), nums: Vec::new() });
+    }
+    let rest = l.nf.strip_prefix("when stealing ")?;
+    let i = rest.find(", instead ")?;
+    let mut nums = l.nums.get(rest[..i].matches('#').count()..)?.to_vec();
+    nums.insert(0, Num { v: 0.0, lo: 0.0, hi: 0.0, ranged: false });
+    Some(Line { text: l.text.clone(), nf: format!("when stealing #{}", &rest[i..]), nums })
+}
+
 static PACK: &[u8] = include_bytes!("../data/pack.bin");
 
 fn num_at(s: &[u8], mut i: usize) -> Option<usize> {
@@ -245,6 +259,12 @@ impl Db {
     pub fn find(&self, l: &Line, ty: Ty, gen: Gen, mod_name: &str, class: Option<u8>, out: &mut Vec<Hit>) {
         self.find_as(l, ty, gen, mod_name, class, false, out);
         if out.is_empty() { self.find_as(l, ty, gen, mod_name, class, true, out); }
+        if out.is_empty() {
+            let Some(w) = worded(l, class.map_or("", |c| self.classes[c as usize].1)) else { return };
+            self.find_as(&w, ty, gen, mod_name, class, false, out);
+            // числа тут нет и на трейде: ищем просто такую строку
+            for h in out.iter_mut() { *h = Hit { v: 0.0, lo: 0.0, hi: 0.0, has_value: false, ..*h }; }
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn find_as(&self, l: &Line, ty: Ty, gen: Gen, mod_name: &str, class: Option<u8>, flip: bool, out: &mut Vec<Hit>) {

@@ -491,7 +491,8 @@ pub fn choose(r: &mut Rows, it: &Item, db: &Db) {
             }
             (Kind::Skill, _) => x.on = !unique && caster && x.val.unwrap_or(0.0) >= 19.0,
             // порчу ищем, только если за неё платят; помазание новый хозяин сделает своё, а поиск по нему почти всегда пуст
-            (Kind::Enchant, _) => x.on = !x.covered && !x.text.starts_with("Allocates") && wanted(&x.text, small) >= 0.4,
+            // зачарование Headhunter заметно в цене: 27.12.2026 пояс с ним от 280 див, без него от 269
+            (Kind::Enchant, _) => x.on = !x.covered && !x.text.starts_with("Allocates") && (x.text.starts_with("When stealing ") || wanted(&x.text, small) >= 0.4),
             _ => {}
         }
     }

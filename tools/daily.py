@@ -21,6 +21,9 @@ GOOD = os.path.join(SNAP, 'good')          # оценка, которая сей
 LAST = os.path.join(SNAP, 'metrics.json')  # её ошибки на настоящих поисках
 SAME = os.path.join(SNAP, 'base.same')     # отпечаток того, что разослали в прошлый раз
 TRAIN = 6 * 3600
+# За этими ценами сборщик следит всегда: зачарования Headhunter. 27.12.2026 с баффом алтаря пояс стоил от 360 див, с остальными от 280, без них от 269.
+WATCH = [('accessory.belt', '{"query":{"status":{"option":"securable"},"name":"Headhunter","type":"Heavy Belt","stats":[{"type":"and","filters":[{"id":"enchant.stat_%s"}]}]},"sort":{"price":"asc"}}' % i)
+         for i in (1263439668, 507999380, 4029996157, 1030618737, 3139889462)]
 SENT = os.path.join(SNAP, 'base.last')
 REPO = release.HOME.split('github.com/')[1]
 # команда gh на этой машине зависает на хранилище паролей рабочего стола: токен лежит в её собственном файле
@@ -189,7 +192,7 @@ def more():
             old = want.get(x['body'])
             want[x['body']] = {'cat': x['cat'], 'text': x['text'] if x['own'] else '', 'body': x['body'], 'n': (old['n'] if old else 0) + 1, 'after': max(old['after'] if old else 0, x['time'] + (129600 if x['own'] else 0))}
     # срок обновить ещё не пришёл - спросим завтра; ответ, который новее этого срока, второй раз не спрашиваем
-    first = sorted((x for x in want.values() if x['after'] < time.time()), key=lambda x: -x['n'])[:150]
+    first = [{'cat': c, 'text': '', 'body': b, 'after': time.time() - 129600} for c, b in WATCH] + sorted((x for x in want.values() if x['after'] < time.time()), key=lambda x: -x['n'])[:150]
     with tempfile.NamedTemporaryFile('w', dir=SNAP, suffix='.txt', delete=False) as t: pass
     try:
         run(sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'text', SNAP, t.name)

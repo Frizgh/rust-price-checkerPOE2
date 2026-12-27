@@ -17,6 +17,8 @@ pub struct Mod {
     pub hits: Vec<Hit>,
     /// Порядковый номер аффикса на предмете: у гибридных модов несколько строк с одним номером.
     pub group: u16,
+    /// Зачарование оставила порча: игра пишет «Corruption Enhancement», а у обычных - просто «Enhancement».
+    pub corr: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,14 +91,14 @@ fn range(s: &str) -> (f32, f32) {
     match s.split_once('-') { Some((a, b)) => (first_num(a), first_num(b)), None => { let v = first_num(s); (v, v) } }
 }
 
-struct Head { ty: Ty, gen: Gen, name: String, tier: Option<u8>, tags: String, incr: f32, enchant: bool }
+struct Head { ty: Ty, gen: Gen, name: String, tier: Option<u8>, tags: String, incr: f32, enchant: bool, corr: bool }
 
 /// `{ Fractured Prefix Modifier "Name" (Tier: 2) — Damage, Fire — 20% Increased }`
 fn header(l: &str) -> Option<Head> {
     let s = l.strip_prefix('{')?.strip_suffix('}')?.trim();
     let mut parts = s.split('—').map(str::trim);
     let main = parts.next()?;
-    let mut h = Head { ty: Ty::Explicit, gen: Gen::None, name: String::new(), tier: None, tags: String::new(), incr: 0.0, enchant: false };
+    let mut h = Head { ty: Ty::Explicit, gen: Gen::None, name: String::new(), tier: None, tags: String::new(), incr: 0.0, enchant: false, corr: false };
     for p in parts {
         if let Some(x) = p.strip_suffix("% Increased") { h.incr = x.trim().parse().unwrap_or(0.0); } else { h.tags = p.to_string(); }
     }
@@ -110,7 +112,7 @@ fn header(l: &str) -> Option<Head> {
     if let Some(t) = main.rfind("(Tier: ") { h.tier = main[t + 7..].split(')').next().and_then(|x| x.trim().parse().ok()); }
     let k = kind;
     if k.contains("Prefix") { h.gen = Gen::Prefix } else if k.contains("Suffix") { h.gen = Gen::Suffix }
-    if k.contains("Enhancement") || k.contains("Corrupt") { h.ty = Ty::Enchant; h.enchant = true; }
+    if k.contains("Enhancement") || k.contains("Corrupt") { h.ty = Ty::Enchant; h.enchant = true; h.corr = k.contains("Corrupt"); }
     else if k.contains("Implicit") { h.ty = Ty::Implicit; }
     else if k.starts_with("Fractured") || k.starts_with("Forgemark") { h.ty = Ty::Fractured; }
     else if k.starts_with("Desecrated") { h.ty = Ty::Desecrated; }
@@ -303,7 +305,7 @@ impl Item {
     fn class_same(&self, db: &Db, k: u8) -> bool { self.class.map_or(true, |c| db.classes[c as usize].1.split('.').next() == db.classes[k as usize].1.split('.').next()) }
 
     fn read_mods(&mut self, s: &[&str], db: &Db, group: &mut u16) {
-        let mut head = Head { ty: Ty::Explicit, gen: Gen::None, name: String::new(), tier: None, tags: String::new(), incr: 0.0, enchant: false };
+        let mut head = Head { ty: Ty::Explicit, gen: Gen::None, name: String::new(), tier: None, tags: String::new(), incr: 0.0, enchant: false, corr: false };
         let mut headed = false;
         let mut i = 0;
         let mut reminder = false;
@@ -360,7 +362,7 @@ impl Item {
                 if hits.is_empty() {
                     if ty == Ty::Skill { line.text = txt.clone(); } else if ty != Ty::Rune { self.unknown.push(line.text.clone()); }
                 } else if boost { self.lookup(&line, ty, &head, db, &mut hits); }
-                self.mods.push(Mod { ty, gen: head.gen, name: head.name.clone(), tier: head.tier, tags: head.tags.clone(), text: line.text, nums: line.nums, hits: std::mem::take(&mut hits), group: *group });
+                self.mods.push(Mod { ty, gen: head.gen, name: head.name.clone(), tier: head.tier, tags: head.tags.clone(), text: line.text, nums: line.nums, hits: std::mem::take(&mut hits), corr: head.corr, group: *group });
                 i = e;
                 done = true;
                 break;

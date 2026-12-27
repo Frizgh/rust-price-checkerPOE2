@@ -341,7 +341,7 @@ impl View {
                 y += 20.0;
                 continue;
             }
-            let c = match r.kind { Kind::Pseudo => 0xFF9A98A8, Kind::Fractured => 0xFFB8A56E, Kind::Crafted => 0xFFCBF1FB, Kind::Enchant if self.item.corrupted => 0xFFE8756A, Kind::Enchant | Kind::Rune => 0xFFA9C4E8, Kind::Skill => 0xFFC9C6BC, _ => MOD };
+            let c = match r.kind { Kind::Pseudo => 0xFF9A98A8, Kind::Fractured => 0xFFB8A56E, Kind::Crafted => 0xFFCBF1FB, Kind::Enchant => 0xFFC5DAE8, Kind::Rune => 0xFFA9C4E8, Kind::Skill => 0xFFC9C6BC, _ => MOD };
             let lines = p.wrap(Font::Item, 15.0, 296.0, &r.text);
             let y0 = y;
             for s in &lines {
@@ -353,7 +353,9 @@ impl View {
             }
             if !r.tier.is_empty() { p.text(Font::Item, 14.0, 19.0, y0 + 15.0, tier_color(r.tier_gen, uniq), &r.tier); }
             // чем отличается от обычного мода, подписываем словами: по одному цвету этого не понять
-            let tag = match r.kind { Kind::Fractured => Some(W::frac), Kind::Enchant => Some(if self.item.corrupted { W::corr } else { W::ench }), _ => None };
+            let corr = r.kind == Kind::Enchant && self.item.mods.iter().any(|m| m.corr && r.text.starts_with(&m.text));
+            let tag = match r.kind { Kind::Fractured => Some(W::frac), Kind::Enchant => Some(if corr { W::corr } else { W::ench }), _ => None };
+            let c = if corr { 0xFFE8756A } else { c };
             if let Some(w) = tag { let x = if r.tier.is_empty() { 19.0 } else { 38.0 }; p.text(Font::Ui, 10.5, x, y0 + 14.0, c, t(l, w)); }
             self.score(p, r.mult, y0);
             p.hit((62.0, y0, 300.0, y - y0), Act::Row(i));

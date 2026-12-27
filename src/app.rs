@@ -148,6 +148,8 @@ impl App {
         if let Some(n) = self.memory.same_item(text) {
             let mut q = r.clone();
             memory::put_back(&mut q, &n.ask, !n.wide);
+            // До версии 1.1.10 зачарований Headhunter программа не знала: в прошлом поиске их нет не потому, что игрок их убрал
+            if n.time < 1_798_400_000 { for (x, a) in q.list.iter_mut().zip(&r.list) { if a.on && x.kind == rows::Kind::Enchant && x.text.starts_with("When stealing ") { x.on = true; } } }
             if q.name_on || q.base_on || q.list.iter().any(|x| x.on && matches!(x.q, Q::Num(..) | Q::Stat(_))) {
                 // все числа на десятую слабее, чем на вещи, - значит, тогда искали «шире»
                 let k: Vec<f32> = q.list.iter().filter(|x| x.on && !x.lower && x.part == 0 && x.val.map_or(false, |v| v >= 20.0)).filter_map(|x| Some(x.min? / x.val?)).collect();
@@ -1947,6 +1949,56 @@ mod tests {
         a.hide(); a.taste = Taste::default();
         a.on_item(&six, T0 + 120_000);
         assert!(a.view.as_ref().unwrap().known.is_none());
+    }
+
+    #[test]
+    fn headhunter_enchantment_is_known() {
+        let belt = include_str!("../tests/items/HeadhunterEnchanted.txt");
+        let line = "When stealing Periodically Enrages, instead gain a random Rare Monster Modifier for 20 seconds";
+        // скрин игрока: строка на поясе есть, а программа её не знала
+        for (now, id) in [(line, "1030618737"), ("When stealing Volatile Plants, instead gain a random Shrine buff for 20 seconds", "1263439668"), ("When stealing Extra Crits, instead gain a random Runic Modifier for 20 seconds", "507999380"),
+            ("When stealing All Damage Chills, instead become possessed by a random Azmerian Spirit for 20 seconds", "4029996157"), ("When stealing Soul Eater, instead gain a random Abyss Modifier for 20 seconds", "3139889462")] {
+            // и с подробным описанием, и с обычным, где в конце строки стоит «(enchant)»
+            for t in [belt.replace(line, now), belt.replace("{ Enhancement }\n", "").replace(line, &format!("{now} (enchant)"))] {
+                let mut a = app();
+                a.on_item(&t, T0);
+                let v = a.view.as_ref().unwrap();
+                assert!(v.item.unknown.is_empty(), "{:?}", v.item.unknown);
+                let r = v.rows.list.iter().find(|r| r.text.starts_with("When stealing")).expect("строки нет");
+                assert!(r.kind == rows::Kind::Enchant && r.on && !r.hidden && r.val.is_none() && r.min.is_none() && r.text == now, "{r:?}");
+                let q = trade::query(&v.item, &v.rows, &a.db, v.opts, 0);
+                assert!(q.contains(&format!("{{\"id\":\"enchant.stat_{id}\"}}")) && q.contains("\"name\":\"Headhunter\""), "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn forgemark_is_known_by_kind_of_item() {
+        for (class, base, mark) in [("Boots", "Cavalry Boots", "Greater Forgemark"), ("Boots", "Cavalry Boots", "Perfect Forgemark"), ("Rings", "Ruby Ring", "Greater Forgemark"), ("Bows", "Warmonger Bow", "Forgemark")] {
+            let mut a = app();
+            a.on_item(&format!("Item Class: {class}\nRarity: Rare\nBehemoth Hoof\n{base}\n--------\nItem Level: 81\n--------\n{{ Prefix Modifier \"\" (Tier: 1) }}\n{mark}\n{{ Suffix Modifier \"of Magma\" (Tier: 2) }}\n+39% to Fire Resistance\n"), T0);
+            let v = a.view.as_ref().unwrap();
+            assert!(v.item.unknown.is_empty() && v.rows.list.iter().any(|r| r.text == mark && r.val.is_none()), "{class} {mark}: {:?}", v.item.unknown);
+        }
+    }
+
+    #[test]
+    fn old_search_does_not_hide_a_newly_known_line() {
+        let belt = include_str!("../tests/items/HeadhunterEnchanted.txt");
+        let on = |a: &App| { let r = a.view.as_ref().unwrap().rows.list.iter().find(|r| r.text.starts_with("When stealing")).unwrap(); r.on };
+        for (now, back) in [(T0, true), (1_798_400_000_000 + 60_000, false)] {
+            // игрок искал этот пояс без зачарования: прежняя версия его не знала, а в новой он снял его сам
+            let mut a = app();
+            a.on_item(belt, now);
+            let i = a.view.as_ref().unwrap().rows.list.iter().position(|r| r.text.starts_with("When stealing")).unwrap();
+            a.act(Act::Row(i), now);
+            searched(&mut a, now, 270.0, 857);
+            // прежняя версия строки не видела, значит, и привычки её снимать не запомнила
+            a.hide(); a.cache.clear(); a.taste = Taste::default();
+            a.on_item(belt, now + 600_000);
+            assert_eq!(on(&a), back);
+            assert_eq!(a.view.as_ref().unwrap().known.is_some(), !back);
+        }
     }
 
     #[test]
