@@ -17,6 +17,7 @@ SNAP = os.path.join(ROOT, 'snapshot')
 DEV = os.path.expanduser('~/.local/share/pricecheck/dev')
 CONF = os.path.expanduser('~/.config/pricecheck')
 LAST = os.path.join(SNAP, 'metrics.json')
+SENT = os.path.join(SNAP, 'base.last')
 REPO = release.HOME.split('github.com/')[1]
 # команда gh на этой машине зависает на хранилище паролей рабочего стола: токен лежит в её собственном файле
 ENV = {**os.environ, 'PATH': os.path.expanduser('~/.local/bin') + ':/usr/local/bin:/usr/bin:/bin', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent', 'GH_PROMPT_DISABLED': '1'}
@@ -94,8 +95,10 @@ def current():
 
 
 def last_base():
+    """Последний разосланный номер: и по сводке, и по своей записи. В сводке только что вышедшей версии базы ещё нет, а у людей она уже стоит."""
     m = re.search(r'^base=(\d+)$', current()[1], re.M)
-    return int(m[1]) if m else 0
+    own = open(SENT).read().strip() if os.path.exists(SENT) else '0'
+    return max(int(m[1]) if m else 0, int(own or 0))
 
 
 def publish(n, base):
@@ -112,6 +115,7 @@ def publish(n, base):
     # прошлую базу оставляем: кто-то мог прочитать прежнюю сводку минуту назад
     names = sorted((a['name'] for a in json.loads(run('gh', 'release', 'view', tag, '--repo', REPO, '--json', 'assets', wait=60))['assets'] if a['name'].startswith('base-')), reverse=True)
     for x in names[2:]: run('gh', 'release', 'delete-asset', tag, x, '--repo', REPO, '--yes', wait=60, ok=False)
+    with open(SENT, 'w') as f: f.write(str(n))
     say('разослана база', n, 'к выпуску', tag)
 
 
