@@ -51,7 +51,8 @@ pub struct Model { pub groups: Vec<Group>, pub day: u32, /// Частоты мо
 /// Что известно о вещах того же вида: обученная оценка и частоты модов
 #[derive(Clone, Copy, Default)]
 pub struct Look<'a> { pub g: Option<&'a Group>, pub f: Option<&'a crate::freq::Cat>, /// Что на таких вещах обычно выбирает сам игрок
-    pub own: Option<&'a crate::memory::Taste> }
+    pub own: Option<&'a crate::memory::Taste>, /// Что выбирают другие: из общей базы
+    pub all: Option<&'a crate::memory::Taste> }
 
 #[derive(Debug, Clone, Default)]
 pub struct Guess { pub div: f32, pub lo: f32, pub hi: f32, pub conf: u8, /// На вещи есть моды, которых в снимке почти не было
@@ -204,7 +205,7 @@ pub fn band(y: f32) -> usize { if y < -7.0 { 0 } else if y < -4.0 { 1 } else if 
 
 impl Model {
     pub fn embedded(db: &Db) -> Model { let mut m = Model::read(include_bytes!("../data/model.bin"), db).unwrap_or_default(); m.freq = crate::freq::Freq::embedded(); m }
-    pub fn look(&self, it: &Item, db: &Db) -> Look<'_> { Look { g: self.group(it, db), f: self.freq.cats.get(it.category(db)), own: None } }
+    pub fn look(&self, it: &Item, db: &Db) -> Look<'_> { Look { g: self.group(it, db), f: self.freq.cats.get(it.category(db)), own: None, all: None } }
 
     /// Оценка редкого или магического предмета; None - для такого класса модели нет.
     /// Что известно о вещах того же вида, если для них есть обученная оценка.
@@ -218,12 +219,13 @@ impl Model {
         let mut v = Vec::with_capacity(128);
         g.vector(&facts(it, db, k, &[]), None, &mut v);
         let raw = g.predict(&v);
+        if !raw.is_finite() { return None; }
         // за пределами увиденных цен ничего не предсказываем: «не меньше N», а не «2000 дивайнов»
         let over = raw > g.top;
         let y = raw.min(g.top);
         let mut ids: Vec<u16> = it.mods.iter().filter(|m| m.gen != Gen::None).map(|m| m.group).collect();
         ids.dedup();
-        let parts = ids.iter().map(|&m| { g.vector(&facts(it, db, k, &[m]), None, &mut v); (m, (raw - g.predict(&v)).clamp(-5.0, 5.0).exp2()) }).collect();
+        let parts = ids.iter().map(|&m| { g.vector(&facts(it, db, k, &[m]), None, &mut v); let d = raw - g.predict(&v); (m, if d.is_finite() { d.clamp(-5.0, 5.0).exp2() } else { 1.0 }) }).collect();
         // мод, которого в снимке почти не было, может стоить сколько угодно: честно раздвигаем верхнюю границу
         let few = it.mods.iter().filter(|m| m.gen != Gen::None && !crate::rows::junk(&m.text)).filter(|m| m.hits.first().map_or(true, |h| g.stats.iter().position(|s| *s == h.stat).map_or(true, |i| g.seen[i] < 5))).count();
         let e = g.err[band(y)].max(0.4);
@@ -239,7 +241,8 @@ impl Model {
         g.vector(&facts(it, db, k, &[]), None, &mut v);
         let y = g.predict(&v);
         g.vector(&facts(it, db, k, groups), None, &mut v);
-        (y - g.predict(&v)).clamp(-6.6, 6.6).exp2()
+        let d = y - g.predict(&v);
+        if d.is_finite() { d.clamp(-6.6, 6.6).exp2() } else { 1.0 }
     }
 
     pub fn write(&self, db: &Db) -> Vec<u8> {
@@ -275,6 +278,8 @@ impl Model {
 
     pub fn read(z: &[u8], db: &Db) -> Option<Model> {
         let len = u32::from_le_bytes(z.get(..4)?.try_into().ok()?) as usize;
+        // настоящая оценка разворачивается в полмегабайта; больше шестнадцати - это уже не она
+        if len > 16 << 20 { return None; }
         let b = miniz_oxide::inflate::decompress_to_vec_with_limit(&z[4..], len).ok()?;
         let mut i = 0usize;
         let mut take = |n: usize| { let s = b.get(i..i + n); i += n; s };
@@ -298,6 +303,7 @@ impl Model {
             for _ in 0..n!() { let a = u16::from_le_bytes(take(2)?.try_into().ok()?); let t = f!(); let r = u16::from_le_bytes(take(2)?.try_into().ok()?); g.nodes.push((a, t, r)); }
             for _ in 0..n!() { g.roots.push(n!() as u32); }
             // испорченный файл не должен увести за границы массива
+            if g.stats.len() > 3000 || g.refs.len() > 255 || g.class_bias.len() > 255 { return None; }
             let nf = BASE + 2 + g.stats.len();
             if g.nodes.iter().any(|t| t.0 != 0xFFFF && t.0 as usize >= nf) || g.roots.iter().any(|&r| r as usize >= g.nodes.len()) { return None; }
             if g.roots.windows(2).any(|w| w[0] >= w[1]) { return None; }

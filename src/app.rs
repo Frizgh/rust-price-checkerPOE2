@@ -44,9 +44,10 @@ pub struct Config { pub league: String, pub auto: bool, pub lang: Lang, pub scal
     pub wait_until: u64, /// Ставить новые версии самой; версия, которая не запустилась (её больше не ставим); с какой версией запускались в прошлый раз
     pub update: bool, pub bad: String, pub last: String, /// Делиться ли проверками: 0 - ещё не спрашивали, 1 - да, 2 - нет; случайный номер установки; адрес общей базы
     pub share: u8, pub id: String, pub hub: String, /// Прежние номера, которые общая база ещё не подтвердила забытыми
-    pub gone: Vec<String>, pub key: String, pub mini: String, pub opts: Opts }
+    pub gone: Vec<String>, /// Номер базы цен, на которой программа упала: её больше не качаем
+    pub nobase: u32, pub key: String, pub mini: String, pub opts: Opts }
 impl Default for Config {
-    fn default() -> Self { Config { league: LEAGUE.into(), auto: false, lang: Lang::Ru, scale: 1.0, restore: false, autostart: false, focus: false, side: true, relax: false, day: (0, 0), wait_until: 0, update: true, bad: String::new(), last: String::new(), share: 0, id: String::new(), hub: String::new(), gone: Vec::new(), key: "`".into(), mini: "Ctrl+`".into(), opts: Opts { status: 0, listed: 0, currency: 0 } } }
+    fn default() -> Self { Config { league: LEAGUE.into(), auto: false, lang: Lang::Ru, scale: 1.0, restore: false, autostart: false, focus: false, side: true, relax: false, day: (0, 0), wait_until: 0, update: true, bad: String::new(), last: String::new(), share: 0, id: String::new(), hub: String::new(), gone: Vec::new(), nobase: 0, key: "`".into(), mini: "Ctrl+`".into(), opts: Opts { status: 0, listed: 0, currency: 0 } } }
 }
 pub const LEAGUE: &str = "Conquerors of Wraeclast";
 const NINJA_TTL: u64 = 3600;
@@ -65,7 +66,8 @@ pub struct App {
     search: Limiter, fetch: Limiter, queue: Vec<Job>, running: Vec<(u32, Job)>, next_id: u32, gen: u32, cache: Vec<Cached>, relax: u8, asked_leagues: bool, /// Моды, появившиеся после выпуска программы: номер и текст
     pub extra: Vec<(String, String)>, stats_try: u64, /// Вопрос, ответ на который сейчас в списке лотов
     asked: Option<Ask>, /// Что игрок уже искал и какие моды выбирает
-    pub memory: Memory, pub taste: Taste, clock: u64, /// Когда снова спросить GitHub о новой версии; что показать внизу окна
+    pub memory: Memory, pub taste: Taste, /// Выбор остальных из общей базы; номер скачанной базы цен, 0 - работает вшитая
+    others: Taste, pub base: u32, clock: u64, /// Когда снова спросить GitHub о новой версии; что показать внизу окна
     update_at: u64, pub strip: Strip, /// Цены от других; случайное число от Windows для номера установки
     common: Common, pub seed: u64, /// Проверки, которые не дошли до общей базы: пойдут следом за первой удачной
     held: Vec<Job>, /// До какого времени приёмник просил подождать
@@ -96,7 +98,7 @@ impl App {
         let model = Model::embedded(&db);
         // курсы на случай, если poe.ninja ещё не ответил: без них лоты в экзалтах не сравнить с дивайнами
         App { known, model, ninja: Ninja { ex: 366.0, chaos: 25.0, ..Ninja::default() }, fresh: None, ninja_left: 0, ninja_try: 0, ninja_gen: 0, cfg, side: -1, learned: Learned::default(), leagues: vec![LEAGUE.into()], history: Vec::new(), view: None, hits: Vec::new(), fonts: Fonts::new(), icons: Icons::embedded(), text: String::new(),
-            search: Limiter::new("5:10:60,15:60:300,30:300:1800"), fetch: Limiter::new("12:4:10,16:12:300,50:300:300"), queue: Vec::new(), running: Vec::new(), next_id: 1, gen: 0, cache: Vec::new(), relax: 0, asked_leagues: false, extra: Vec::new(), stats_try: 0, asked: None, memory: Memory::default(), taste: Taste::default(), clock: 0, update_at: 0, strip: Strip::None, common: Common::default(), seed: 0, held: Vec::new(), hub_until: 0, db }
+            search: Limiter::new("5:10:60,15:60:300,30:300:1800"), fetch: Limiter::new("12:4:10,16:12:300,50:300:300"), queue: Vec::new(), running: Vec::new(), next_id: 1, gen: 0, cache: Vec::new(), relax: 0, asked_leagues: false, extra: Vec::new(), stats_try: 0, asked: None, memory: Memory::default(), taste: Taste::default(), others: Taste::default(), base: 0, clock: 0, update_at: 0, strip: Strip::None, common: Common::default(), seed: 0, held: Vec::new(), hub_until: 0, db }
     }
 
     fn blank(&self, page: Page) -> View {
@@ -128,7 +130,7 @@ impl App {
         let mut v = self.blank(Page::Item);
         self.price(&it, &mut v, now);
         // своей оценки нет (джевелы, заготовки) - моды всё равно выбираем по настоящим частотам
-        let look = look(&self.model, &self.taste, &it, &self.db);
+        let look = look(&self.model, &self.taste, &self.others, &it, &self.db);
         if let Some(g) = &v.guess { apply_guess(&mut r, &it, g, &self.db, &self.known, &self.model, look); } else { rows::pick(&mut r, &it, &self.db, look); }
         rows::habit(&mut r, &it, &self.db, look);
         // вещь с такими же модами уже искали: берём те же моды, что бы ни предложил автовыбор
@@ -508,6 +510,14 @@ impl App {
         self.search.until = t; self.fetch.until = t; self.cfg.wait_until = t;
     }
 
+    /// Номер вшитой оценки в тех же часах, что и у скачанной: старее неё скачанную не берём.
+    pub fn embedded_id(&self) -> u32 { Model::embedded(&self.db).day * 24 }
+    /// Новая база цен вместо вшитой. false - файл не годится, всё остаётся как было. После неё поправки надо пересчитать (`relearn`).
+    pub fn load_base(&mut self, b: &[u8]) -> bool {
+        let (Some(id), Some((m, t))) = (crate::base::id(b), crate::base::read(b, &self.db)) else { return false };
+        self.model = m; self.others = t; self.base = id;
+        true
+    }
     /// Память о прошлых проверках: цены, поправки к оценке и привычки выбора. Всё считается заново по файлу проверок, поэтому
     /// не зависит от версии программы. `picks` - сохранённые привычки; если их ещё нет, собираем и их.
     pub fn relearn(&mut self, checks: &str, picks: Option<&str>) {
@@ -533,7 +543,7 @@ impl App {
     fn guess_choice(&mut self, it: &Item, ask: &Sign) {
         let mut r = rows::build(it, &self.db, &self.known);
         // привычки, набранные к этому дню, уже действуют: иначе нынешнее согласие не перевесило бы прежний отказ
-        let look = look(&self.model, &self.taste, it, &self.db);
+        let look = look(&self.model, &self.taste, &self.others, it, &self.db);
         match self.model.guess(it, &self.db, &self.known) { Some(g) if !rows::blank_base(it, &self.db) => apply_guess(&mut r, it, &g, &self.db, &self.known, &self.model, look), _ => rows::pick(&mut r, it, &self.db, look) }
         rows::habit(&mut r, it, &self.db, look);
         let mut q = r.clone();
@@ -615,14 +625,14 @@ impl App {
             Act::Row(i) => { if !matches!(v.rows.list[i].q, Q::Info) { v.rows.toggle(i); changed = true; } }
             Act::Relax => { v.relax = !v.relax; self.cfg.relax = v.relax; out.push(Cmd::Save(1)); }
             // включаем ещё несколько самых ценных модов: сколько можно, теперь знаем точно - по настоящему числу лотов
-            Act::Refine => { if rows::refine(&mut v.rows, &v.item, &self.db, look(&self.model, &self.taste, &v.item, &self.db), v.total) { v.auto = v.rows.list.iter().map(|x| x.on).collect(); v.offer = v.auto.clone(); self.edited(); out.extend(self.start_search(now)); return out; } v.loose = false; }
+            Act::Refine => { if rows::refine(&mut v.rows, &v.item, &self.db, look(&self.model, &self.taste, &self.others, &v.item, &self.db), v.total) { v.auto = v.rows.list.iter().map(|x| x.on).collect(); v.offer = v.auto.clone(); self.edited(); out.extend(self.start_search(now)); return out; } v.loose = false; }
             Act::DropNext => { if let Some(c) = self.loosen(now, true) { out.extend(c); return out; } self.view.as_mut().unwrap().can_drop = false; }
             Act::Base => { if v.item.rarity != Rarity::Unique { v.rows.base_on = !v.rows.base_on; changed = true; } }
             Act::Name => { v.rows.name_on = !v.rows.name_on; v.rows.base_on = true; changed = true; }
             Act::Hidden => v.show_hidden = !v.show_hidden,
             Act::Mode(m) => { v.mode = m; rows::spread(&mut v.rows, [0.0, 0.1, 0.2, 0.3][m as usize & 3]); changed = true; }
             Act::EstOpen => { v.est_open = !v.est_open; self.cfg.side = v.est_open; out.push(Cmd::Save(1)); }
-            Act::Apply => { if let Some(g) = v.guess.clone() { let it = v.item.clone(); let k = look(&self.model, &self.taste, &it, &self.db); apply_guess(&mut v.rows, &it, &g, &self.db, &self.known, &self.model, k); v.auto = v.rows.list.iter().map(|x| x.on).collect(); v.offer = v.auto.clone(); } out.extend(self.start_search(now)); return out; }
+            Act::Apply => { if let Some(g) = v.guess.clone() { let it = v.item.clone(); let k = look(&self.model, &self.taste, &self.others, &it, &self.db); apply_guess(&mut v.rows, &it, &g, &self.db, &self.known, &self.model, k); v.auto = v.rows.list.iter().map(|x| x.on).collect(); v.offer = v.auto.clone(); } out.extend(self.start_search(now)); return out; }
             Act::Search => { self.relax = 0; v.miss = 0; v.widened = false; self.notice(&mut out); out.extend(self.start_search(now)); return out; }
             // «обновить» повторяет тот же вопрос вместе с уже разрешёнными послаблениями, иначе пришлось бы тратить запросы на них снова
             Act::Again if matches!(v.phase, Phase::Busy | Phase::Wait(_)) => {} // уже ищем: второй такой же запрос не нужен
@@ -675,7 +685,7 @@ impl App {
     /// Не слишком ли широк поиск: лотов сотни, а ценные моды не выбраны. Тогда самые дешёвые лоты хуже нашей вещи, и цена по ним занижена.
     fn judge(&mut self) {
         let Some(v) = self.view.as_mut() else { return };
-        v.loose = v.phase == Phase::Done && v.miss == 0 && !v.lots.is_empty() && rows::refine(&mut v.rows.clone(), &v.item, &self.db, look(&self.model, &self.taste, &v.item, &self.db), v.total);
+        v.loose = v.phase == Phase::Done && v.miss == 0 && !v.lots.is_empty() && rows::refine(&mut v.rows.clone(), &v.item, &self.db, look(&self.model, &self.taste, &self.others, &v.item, &self.db), v.total);
     }
 
     /// Прикидка «сколько найдётся» для выбранных сейчас модов.
@@ -888,7 +898,7 @@ impl App {
 }
 
 /// Всё, что известно о таких вещах: модель, частоты модов и привычки самого игрока.
-fn look<'a>(m: &'a Model, t: &'a Taste, it: &Item, db: &Db) -> Look<'a> { Look { own: Some(t), ..m.look(it, db) } }
+fn look<'a>(m: &'a Model, t: &'a Taste, o: &'a Taste, it: &Item, db: &Db) -> Look<'a> { Look { own: Some(t), all: Some(o).filter(|o| !o.map.is_empty()), ..m.look(it, db) } }
 
 fn day(now: u64) -> u32 { (now / 86_400_000) as u32 }
 

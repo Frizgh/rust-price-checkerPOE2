@@ -32,6 +32,9 @@ const WM_AGAIN: u32 = WM_APP + 3;
 const WM_FRONT: u32 = WM_APP + 4;
 const WM_UPD: u32 = WM_APP + 5;
 const WM_OLD: u32 = WM_APP + 6;
+const BASE: &str = "base.bin";
+/// Метка «сейчас читаем скачанную базу»: осталась с прошлого запуска - значит, на ней программа и упала.
+const BASE_TRY: &str = "base.try";
 /// Прежние проверки и лоты к ним, прочитанные в стороне.
 static OLD_CHECKS: std::sync::Mutex<Option<(String, Vec<(u32, String)>)>> = std::sync::Mutex::new(None);
 const HK_MAIN: i32 = 1;
@@ -273,7 +276,8 @@ fn read_exact(p: &Path, size: usize) -> Option<Vec<u8>> { if std::fs::metadata(p
 /// С чем вернулся поход на GitHub: удалось ли узнать, какая версия последняя, и что скачано.
 struct Got { hand: bool, ok: bool, /// Чем кончилось: для журнала
     why: String, version: String, /// Адрес общей базы из сводки
-    hub: String, fresh: Option<Fresh>, /// Новая версия есть, но папка с программой закрыта для записи
+    hub: String, /// Новая база цен, уже сверенная с подписанной сводкой
+    base: Option<Vec<u8>>, fresh: Option<Fresh>, /// Новая версия есть, но папка с программой закрыта для записи
     stuck: bool }
 static GOT: std::sync::Mutex<Option<Got>> = std::sync::Mutex::new(None);
 static ASKING: AtomicBool = AtomicBool::new(false);
@@ -306,8 +310,8 @@ fn feed() -> (String, String) {
     (update::FEED.into(), format!("{}/releases/download/", update::HOME))
 }
 /// В отдельном потоке: читает сводку и, если версия новее, скачивает её рядом с настройками. Всё сверяется с подписью и отпечатком.
-fn look_for_update(dir: &Path, bad: &str, hand: bool) -> Got {
-    let mut g = Got { hand, ok: false, why: String::new(), version: String::new(), hub: String::new(), fresh: None, stuck: false };
+fn look_for_update(dir: &Path, bad: &str, hand: bool, base: u32, nobase: u32) -> Got {
+    let mut g = Got { hand, ok: false, why: String::new(), version: String::new(), hub: String::new(), base: None, fresh: None, stuck: false };
     let (url, from) = feed();
     let (code, _, b) = fetch(&url, None, 64 << 10);
     if code != 200 { g.why = format!("сводка: ответ {code}"); return g; }
@@ -316,6 +320,10 @@ fn look_for_update(dir: &Path, bad: &str, hand: bool) -> Got {
     g.why = format!("последняя версия {}", f.version);
     g.version = f.version.clone();
     g.hub = f.share.clone();
+    if let Some((id, e)) = f.base.as_ref().filter(|b| b.0 > base && b.0 != nobase && b.1.size <= pricecheck::base::MOST) {
+        let (code, _, b) = fetch(&e.url, None, e.size);
+        if code == 200 && b.len() == e.size && sha256(&b) == Some(e.sha) && pricecheck::base::id(&b) == Some(*id) { g.base = Some(b); g.why += ", новая база цен"; } else { g.why += &format!(", база цен не скачалась: {code}"); }
+    }
     // версию, которая однажды не запустилась, снова ставим только по просьбе
     if !update::newer(&f.version, VERSION) || (f.version == bad && !hand) { return g; }
     let Some(e) = f.exe else { return g };
@@ -374,7 +382,7 @@ fn load_cfg(d: &PathBuf) -> Config {
         let Some((k, v)) = l.split_once('=') else { continue };
         match k.trim() {
             "league" if !v.is_empty() && v.len() < 100 => c.league = v.into(), "auto" => c.auto = v == "1", "lang" => c.lang = if v == "en" { Lang::En } else { Lang::Ru }, "scale" => c.scale = v.parse().unwrap_or(1.0f32).clamp(0.6, 2.0),
-            "restore" => c.restore = v == "1", "autostart" => c.autostart = v == "1", "focus" => c.focus = v == "1", "side" => c.side = v != "0", "missing" => c.relax = v == "1", "wait" => c.wait_until = v.parse().unwrap_or(0), "update" => c.update = v != "0", "bad" if v.len() < 20 => c.bad = v.into(), "last" if v.len() < 20 => c.last = v.into(), "share" => c.share = v.parse().ok().filter(|n| *n < 3).unwrap_or(0), "id" if v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()) => c.id = v.into(), "hub" if hub_ok(v) => c.hub = v.into(), "gone" => c.gone = v.split(',').filter(|g| g.len() == 16 && g.bytes().all(|b| b.is_ascii_hexdigit())).take(9).map(String::from).collect(), "days" => if let Some((a, b)) = v.split_once(',') { c.day = (a.parse().unwrap_or(0), b.parse().unwrap_or(0)); }, "key" if parse_key(v).is_some() => c.key = v.into(), "mini" if v == "-" || parse_key(v).is_some() => c.mini = v.into(),
+            "restore" => c.restore = v == "1", "autostart" => c.autostart = v == "1", "focus" => c.focus = v == "1", "side" => c.side = v != "0", "missing" => c.relax = v == "1", "wait" => c.wait_until = v.parse().unwrap_or(0), "update" => c.update = v != "0", "nobase" => c.nobase = v.parse().unwrap_or(0), "bad" if v.len() < 20 => c.bad = v.into(), "last" if v.len() < 20 => c.last = v.into(), "share" => c.share = v.parse().ok().filter(|n| *n < 3).unwrap_or(0), "id" if v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()) => c.id = v.into(), "hub" if hub_ok(v) => c.hub = v.into(), "gone" => c.gone = v.split(',').filter(|g| g.len() == 16 && g.bytes().all(|b| b.is_ascii_hexdigit())).take(9).map(String::from).collect(), "days" => if let Some((a, b)) = v.split_once(',') { c.day = (a.parse().unwrap_or(0), b.parse().unwrap_or(0)); }, "key" if parse_key(v).is_some() => c.key = v.into(), "mini" if v == "-" || parse_key(v).is_some() => c.mini = v.into(),
             "opts" => { let n: Vec<u8> = v.split(',').filter_map(|x| x.parse().ok()).collect(); if n.len() == 3 && n[0] < 4 && n[1] < 7 && n[2] < 4 { c.opts.status = n[0]; c.opts.listed = n[1]; c.opts.currency = n[2]; } }
             _ => {}
         }
@@ -391,7 +399,7 @@ impl Shell {
         let (a, c) = (&self.app, &self.app.cfg);
         let b = |v: bool| v as u8;
         let esc = |s: &str| s.replace('\\', "\\\\").replace('\r', "").replace('\n', "\\n").replace('\t', " ");
-        if what & 1 != 0 { write(self.dir.join("settings.ini"), &format!("league={}\nkey={}\nmini={}\nauto={}\nlang={}\nscale={}\nrestore={}\nautostart={}\nfocus={}\nside={}\nmissing={}\nwait={}\nupdate={}\nbad={}\nlast={}\nshare={}\nid={}\nhub={}\ngone={}\ndays={},{}\nopts={},{},{}\n", c.league, c.key, c.mini, b(c.auto), if c.lang == Lang::En { "en" } else { "ru" }, c.scale, b(c.restore), b(c.autostart), b(c.focus), b(c.side), b(c.relax), c.wait_until, b(c.update), c.bad, c.last, c.share, c.id, c.hub, c.gone.join(","), c.day.0, c.day.1, c.opts.status, c.opts.listed, c.opts.currency)); }
+        if what & 1 != 0 { write(self.dir.join("settings.ini"), &format!("league={}\nkey={}\nmini={}\nauto={}\nlang={}\nscale={}\nrestore={}\nautostart={}\nfocus={}\nside={}\nmissing={}\nwait={}\nupdate={}\nnobase={}\nbad={}\nlast={}\nshare={}\nid={}\nhub={}\ngone={}\ndays={},{}\nopts={},{},{}\n", c.league, c.key, c.mini, b(c.auto), if c.lang == Lang::En { "en" } else { "ru" }, c.scale, b(c.restore), b(c.autostart), b(c.focus), b(c.side), b(c.relax), c.wait_until, b(c.update), c.nobase, c.bad, c.last, c.share, c.id, c.hub, c.gone.join(","), c.day.0, c.day.1, c.opts.status, c.opts.listed, c.opts.currency)); }
         if what & 2 != 0 {
             write(self.dir.join("history.txt"), &a.history.iter().take(100).map(|h| format!("{}\t{}\t{}\t{}\t{}\t{}\n", h.time, h.row.div, h.row.traded as u8, h.row.rarity as u8, h.row.name.replace(['\t', '\n'], " "), esc(&h.text))).collect::<String>());
         }
@@ -404,6 +412,15 @@ impl Shell {
         let read = |n: &str| std::fs::read_to_string(self.dir.join(n)).unwrap_or_default();
         if let Some(n) = Ninja::load(&read("prices.txt")) { if n.league == self.app.cfg.league { self.app.ninja = n; } }
         for l in read("newmods.txt").lines() { if let Some((i, t)) = l.split_once('\t') { self.app.load_extra(i, &t.replace("\\n", "\n")); } }
+        // Скачанная база цен вместо вшитой, если она новее. Строго после новых модов: оценка ссылается и на них.
+        // Метка с номером осталась с прошлого раза - на этой базе программа упала: выбрасываем и больше не качаем.
+        let (base, mark) = (self.dir.join(BASE), self.dir.join(BASE_TRY));
+        if let Ok(m) = std::fs::read_to_string(&mark) { self.app.cfg.nobase = m.trim().parse().unwrap_or(0); self.save(1); let _ = std::fs::remove_file(&base); let _ = std::fs::remove_file(&mark); }
+        if let Some(b) = std::fs::metadata(&base).ok().filter(|m| m.len() <= pricecheck::base::MOST as u64).and_then(|_| std::fs::read(&base).ok()) {
+            let id = pricecheck::base::id(&b).unwrap_or(0);
+            let _ = std::fs::write(&mark, id.to_string());
+            if id <= self.app.embedded_id() || !self.app.load_base(&b) { let _ = std::fs::remove_file(&base); }
+        }
         for l in read("history.txt").lines() {
             let f: Vec<&str> = l.splitn(6, '\t').collect();
             if f.len() != 6 { continue; }
@@ -685,14 +702,21 @@ impl Shell {
     /// Спрашивает GitHub о новой версии. Вторая проверка, пока идёт первая, не нужна.
     fn ask_update(&mut self, hand: bool) {
         if !update::ON || ASKING.swap(true, Ordering::Relaxed) { return; }
-        let (dir, bad) = (self.dir.clone(), self.app.cfg.bad.clone());
-        let run = move || { let g = look_for_update(&dir, &bad, hand); *GOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(g); unsafe { PostMessageW(MAIN.load(Ordering::Relaxed) as HWND, WM_UPD, 0, 0); } };
+        let (dir, bad, base, no) = (self.dir.clone(), self.app.cfg.bad.clone(), self.app.base.max(self.app.embedded_id()), self.app.cfg.nobase);
+        let run = move || { let g = look_for_update(&dir, &bad, hand, base, no); *GOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(g); unsafe { PostMessageW(MAIN.load(Ordering::Relaxed) as HWND, WM_UPD, 0, 0); } };
         if std::thread::Builder::new().stack_size(256 << 10).spawn(run).is_err() { ASKING.store(false, Ordering::Relaxed); }
     }
     fn update_answer(&mut self) {
         let Some(g) = GOT.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         ASKING.store(false, Ordering::Relaxed);
         append(self.dir.join("update.log"), format!("{}\t{VERSION}\t{}\n", now() / 1000, g.why).as_bytes(), 50 << 10);
+        // новая база цен работает сразу, перезапуск не нужен; поправки игрока считаем к ней заново
+        if let Some(b) = &g.base {
+            // метку ставим до первой пробы: упадём - при следующем запуске эту базу уже не возьмём
+            let _ = std::fs::write(self.dir.join(BASE_TRY), pricecheck::base::id(b).unwrap_or(0).to_string());
+            if self.app.load_base(b) { self.recall(); let t = self.dir.join("base.part"); if std::fs::write(&t, b).is_ok() { let _ = std::fs::rename(&t, self.dir.join(BASE)); } }
+            unsafe { SetTimer(self.main, T_CLEAN, 6000, None); }
+        }
         // сеть моргнула - повторяем через 20 секунд и через минуту, дальше уже через полчаса
         if g.ok { self.fails = 0; if g.hub.is_empty() || hub_ok(&g.hub) { let c = self.app.set_hub(&g.hub); self.run(c); } } else {
             self.fails += 1;
@@ -760,7 +784,7 @@ impl Shell {
                     }
                 }
                 if !ready.is_null() { CloseHandle(ready); }
-                if works { let _ = std::fs::remove_file(&f.file); ExitProcess(0); }
+                if works { for p in [&f.file, &self.dir.join(BASE_TRY)] { let _ = std::fs::remove_file(p); } ExitProcess(0); }
             }
         }
         // не заработала: прежний файл - на место. Антивирус может придержать файл, поэтому пробуем несколько раз
@@ -895,7 +919,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 T_POLL => { let f = GetForegroundWindow(); if f as usize != s.last_front { s.last_front = f as usize; s.foreground(f); } }
                 T_SWAP => s.try_swap(),
                 T_AGAIN => { KillTimer(h, T_AGAIN); s.ask_update(false); }
-                T_CLEAN => { KillTimer(h, T_CLEAN); clean(s.update.is_none()); }
+                T_CLEAN => { KillTimer(h, T_CLEAN); clean(s.update.is_none()); let _ = std::fs::remove_file(s.dir.join(BASE_TRY)); }
                 T_LATE => { KillTimer(h, T_LATE); PostMessageW(h, WM_NET, 0, 0); }
                 T_FIRST => { KillTimer(h, T_FIRST); let c = s.app.refresh(now()); s.run(c); say_ready(); }
                 _ => {}
@@ -921,7 +945,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_AGAIN => { with(|s| s.page(false)); 0 }
-        WM_DESTROY => { with(|s| { s.save(3); let n = s.tray(); Shell_NotifyIconW(NIM_DELETE, &n); }); PostQuitMessage(0); 0 }
+        WM_DESTROY => { with(|s| { s.save(3); let _ = std::fs::remove_file(s.dir.join(BASE_TRY)); let n = s.tray(); Shell_NotifyIconW(NIM_DELETE, &n); }); PostQuitMessage(0); 0 }
         _ => {
             if with(|s| if m == s.taskbar_msg && m != 0 { s.tray_add(); true } else { false }) == Some(true) { return 0; }
             DefWindowProcW(h, m, wp, lp)

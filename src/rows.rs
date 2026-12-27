@@ -589,12 +589,14 @@ fn candidates(r: &Rows, it: &Item, db: &Db, g: Look, small: bool) -> Vec<(f32, u
     let mut w: Vec<(f32, usize)> = Vec::new();
     // привычку включать мод слабому роллу не засчитываем, привычку выключать - всегда
     let own = |x: &Row| g.own.map_or(0.0, |t| memory::key(x, db).map_or(0.0, |k| { let kind = memory::kind(it, db); let s = t.score(&kind, &k); if s > 0.0 && !t.strong(&kind, &k, memory::force(x, it, db)) { 0.0 } else { s } }));
+    // мнение остальных - только подсказка: сильнее, чем на одно удвоение цены, выбор не сдвигает
+    let all = |x: &Row| g.all.map_or(0.0, |t| memory::key(x, db).map_or(0.0, |k| (0.6 * t.score(&memory::kind(it, db), &k)).clamp(-1.0, 1.0)));
     for (i, x) in r.list.iter().enumerate() {
         // обычный двойник выбранного фрактурного мода - тот же самый мод
         let twin = x.alt && i > 0 && r.list[i - 1].on;
         if !affix(x) || x.on || x.hidden || x.covered || twin { continue; }
         // Снимок рынка маленький, и оценка порой хвалит любой мод первого тира. Поэтому чем меньше мод обычно ценят, тем меньше ей верим.
-        w.push((x.mult.max(0.01).log2().clamp(-1.0, 6.0) * (wanted(&x.text, small) / 0.7).clamp(0.25, 1.0) + 0.5 * worth(x, it, db, small) + 0.9 * own(x), i));
+        w.push((x.mult.max(0.01).log2().clamp(-1.0, 6.0) * (wanted(&x.text, small) / 0.7).clamp(0.25, 1.0) + 0.5 * worth(x, it, db, small) + 0.9 * own(x) + all(x), i));
     }
     // такой же мод в имплисите ценят вместе с суффиксом: ставим его сразу следом
     if !small {

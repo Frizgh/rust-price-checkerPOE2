@@ -216,6 +216,44 @@ fn main() {
         }
         // ссылки на лоты из сохранённого ответа трейда
         Some("links") => for o in pricecheck::trade::parse_lots(&std::fs::read_to_string(&a[1]).unwrap(), 0, |_| 1.0).unwrap() { println!("{}", pricecheck::trade::lot_link(pricecheck::app::LEAGUE, &o, 0)); },
+        // база цен для рассылки: dev base выход.bin номер model.bin freq.bin [picks.txt]
+        // и проверка, что программа её примет, а оценки знакомых вещей не разъехались: dev base? base.bin
+        Some("base") => {
+            let r = |i: usize| std::fs::read(&a[i]).unwrap();
+            let (m, f, t) = (r(3), r(4), a.get(5).map(|p| std::fs::read(p).unwrap()).unwrap_or_default());
+            let b = pricecheck::base::write(a[2].parse().unwrap(), &[("model", &m), ("freq", &f), ("taste", &t)]);
+            std::fs::write(&a[1], &b).unwrap();
+            println!("{} байт", b.len());
+        }
+        // вид вещи для каждой проверки из общей базы: dev kinds проверки.jsonl выход.json -> [[кто, вид, строки], ...]
+        Some("kinds") => {
+            use pricecheck::json::{quote, J};
+            let mut o = String::from("[");
+            for l in std::fs::read_to_string(&a[1]).unwrap().lines() {
+                let Some(j) = J::parse(l) else { continue };
+                let Ok(i) = Item::parse(j.get("text").str(), &db) else { continue };
+                // строка выбора: ключ, что предложила программа, что выбрал игрок
+                let rows: Vec<String> = j.get("rows").arr().iter().filter_map(|r| { let r = r.arr(); let (k, a, b) = (r.first()?.str(), r.get(1)?.num()?, r.get(2)?.num()?); (!k.is_empty() && k.len() < 200 && !k.contains(['\t', '\n'])).then(|| format!("[{},{},{}]", quote(k), a as u8, b as u8)) }).collect();
+                if o.len() > 1 { o.push(','); }
+                o += &format!("[{},{},[{}]]", quote(j.get("who").str()), quote(&pricecheck::memory::kind(&i, &db)), rows.join(","));
+            }
+            std::fs::write(&a[2], o + "]").unwrap();
+        }
+        Some("base?") => {
+            use pricecheck::{estimate::Model, rows::Known};
+            let b = std::fs::read(&a[1]).unwrap();
+            let Some((new, taste)) = pricecheck::base::read(&b, &db) else { println!("НЕ ГОДИТСЯ: программа такую базу не примет"); std::process::exit(1) };
+            let (old, k) = (Model::embedded(&db), Known::new(&db));
+            let mut d: Vec<f32> = Vec::new();
+            for f in std::fs::read_dir(&a[2]).unwrap() {
+                let Ok(i) = Item::parse(&std::fs::read_to_string(f.unwrap().path()).unwrap(), &db) else { continue };
+                if let (Some(x), Some(y)) = (old.guess(&i, &db, &k), new.guess(&i, &db, &k)) { if !(y.div.is_finite() && y.div > 0.0 && y.lo <= y.div && y.hi >= y.div) { println!("НЕ ГОДИТСЯ: {} -> {}", i.base, y.div); std::process::exit(1); } d.push((y.div / x.div).log2()); }
+            }
+            d.sort_by(f32::total_cmp);
+            let (mid, far) = (d[d.len() / 2], d.iter().map(|v| v.abs()).fold(0.0, f32::max));
+            println!("номер {:?}, видов вещей с оценкой {}, привычек {}, проверено вещей {}: сдвиг ×{:.2}, самый большой ×{:.1}", pricecheck::base::id(&b), new.groups.iter().filter(|g| !g.roots.is_empty()).count(), taste.map.len(), d.len(), mid.exp2(), far.exp2());
+            if mid.abs() > 2.0 || far > 6.0 { println!("НЕ ГОДИТСЯ: оценки разъехались"); std::process::exit(1); }
+        }
         // шапки всех редкостей друг под другом: dev plate кадр.png ширина высота
         Some("plate") => {
             use pricecheck::item::Rarity as R;

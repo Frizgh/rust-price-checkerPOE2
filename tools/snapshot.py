@@ -11,7 +11,7 @@
 примерно после 15 просмотров лотов за 10 минут. Имена продавцов не сохраняются, только короткий хеш,
 чтобы не считать одного продавца много раз.
 """
-import calendar, collections, glob, hashlib, json, os, random, re, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, calendar, collections, glob, gzip, hashlib, json, os, random, re, sys, time, urllib.error, urllib.parse, urllib.request, zlib
 
 API = 'https://www.pathofexile.com/api/trade2'
 NINJA = 'https://poe.ninja/poe2/api/economy/exchange/current/overview?type=Currency&league='
@@ -121,11 +121,21 @@ def slim(x, c):
     return {'id': x['id'], 'cat': c, 'price': x['listing']['price'], 'indexed': x['listing'].get('indexed'), 'acc': acc, 'item': {k: x['item'][k] for k in KEEP + MODS if k in x['item']}}
 
 
+def lines(path):
+    """Строки файла, сжатого или нет. Оборванный на середине хвост пропускаем."""
+    try:
+        with (gzip.open(path, 'rt', encoding='utf-8') if path.endswith('.gz') else open(path, encoding='utf-8')) as f:
+            for l in f:
+                try: yield json.loads(l)
+                except ValueError: pass
+    except (EOFError, OSError, zlib.error) as e: print('файл оборван', os.path.basename(path), e)
+
+
 def asks(d, src, league):
     """Ищем как игрок. Свежие лоты стоят кто во что горазд, а самые дешёвые с нужными модами и есть рыночная цена."""
     os.makedirs(os.path.join(d, 'floor'), exist_ok=True)
-    path = lambda c: os.path.join(d, 'floor', c + '.jsonl')
-    done = {json.loads(l)['body'] for f in glob.glob(path('*')) for l in open(f, encoding='utf-8')}
+    path = lambda c: os.path.join(d, 'floor', c + '.jsonl.gz')
+    done = {x['body'] for f in glob.glob(os.path.join(d, 'floor', '*.jsonl*')) for x in lines(f)}
     todo = [q for q in map(json.loads, open(src, encoding='utf-8')) if q['body'] not in done]
     lg = urllib.parse.quote(league)
     print('вопросов', len(todo), flush=True)
@@ -135,7 +145,7 @@ def asks(d, src, league):
         f = call(f"{API}/fetch/{','.join(r['result'][:10])}?query={r['id']}&realm=poe2") if r['result'] else {'result': []}
         if not f: continue
         lots = [slim(x, q['cat']) for x in f['result'] if x and (x.get('listing') or {}).get('price')]
-        with open(path(q['cat']), 'a', encoding='utf-8') as o:
+        with gzip.open(path(q['cat']), 'at', encoding='utf-8') as o:
             o.write(json.dumps({'time': int(time.time()), **q, 'total': r.get('total'), 'lots': lots}, ensure_ascii=False) + '\n')
         print(time.strftime('%H:%M:%S'), q['cat'], 'нашлось', r.get('total'), 'оценка', round(q['est'], 2), 'дешевле всего', [f"{x['price']['amount']} {x['price']['currency'][:3]}" for x in lots[:3]], flush=True)
 
@@ -244,15 +254,57 @@ def floor_price(lots, rate):
     return (p[1] if len(p) >= 3 else p[0]) if p else None
 
 
+def fine(v, lo=1e-4, hi=2000.0): return isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi
+
+
+def shared(path, league=None, rate=None):
+    """Проверки из общей базы (server/deploy.py pull). Их присылает кто угодно, поэтому каждую проверяем отдельно: испорченная или
+    неправдоподобная пропускается, а один источник, сколько бы он ни прислал, остальных не перевесит."""
+    if not os.path.exists(path): return
+    kinds = {v: k for k, v in CLASS.items()}
+    seen, much = set(), collections.Counter()
+    for l in lines(path):
+        try:
+            b = json.loads(l['body'])
+            x = json.loads(zlib.decompressobj(-15).decompress(base64.urlsafe_b64decode(b['x'] + '=' * (-len(b['x']) % 4)), 1 << 20))
+            text_, p, who, src, t = x['item'], json.loads(b['p']), str(l['who']), str(l['src']), int(l['t'])
+            if b['good'] != 1 or (league and x['l'] != league) or not isinstance(text_, str) or len(text_) > 6000 or '####' in text_ or '\t' in text_: continue
+            cat = kinds.get(text_.split('\n', 1)[0].removeprefix('Item Class: '))
+            if not cat or not fine(p[0]) or (who, t, text_) in seen: continue
+            lots = []
+            for y in x['lots'][:10]:
+                q = y['price']
+                if not (isinstance(q['currency'], str) and fine(q['amount'], 0.01, 1e6) and isinstance(y['item'], dict)): continue
+                y = {'price': {'amount': q['amount'], 'currency': q['currency']}, 'indexed': '', 'acc': str(y['id'])[:16], 'item': y['item']}
+                if '####' in text(y['item'], cat): continue
+                lots.append(y)
+            # цена должна следовать из присланных лотов: иначе её просто выдумали
+            v = floor_price(lots, rate) if rate and len(lots) >= 3 else None
+            if v and not 0.6 <= v / p[0] <= 1.7: continue
+            much[src] += 1
+            if much[src] > 60: continue
+            seen.add((who, t, text_))
+            rows = [r for r in x.get('rows') or [] if isinstance(r, list) and len(r) == 3 and isinstance(r[0], str) and r[1] in (0, 1) and r[2] in (0, 1)][:80]
+            yield {'cat': cat, 'time': t, 'text': text_, 'lots': lots, 'price': float(p[0]), 'who': who, 'src': src, 'rows': rows}
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, zlib.error): continue
+
+
+def balanced(l):
+    """Одному источнику - не больше четверти: иначе оценку для всех определял бы самый усердный."""
+    most, much = max(15, len(l) // 4), collections.Counter()
+    for x in l:
+        much[x['src']] += 1
+        if much[x['src']] <= most: yield x
+
+
 def convert(d, out):
     about = os.path.join(d, 'about.json')
     r = rates(json.load(open(about))['league'] if os.path.exists(about) else 'Conquerors of Wraeclast')
     rate = {'divine': 1.0, 'exalted': 1 / r['exalted'], 'chaos': 1 / r['chaos']}
     n = 0
     with open(out, 'w', encoding='utf-8') as o:
-        for f in sorted(glob.glob(os.path.join(d, '*.jsonl'))):
-            for l in open(f, encoding='utf-8'):
-                x = json.loads(l)
+        for f in (os.path.join(d, c + '.jsonl') for c in CATS if os.path.exists(os.path.join(d, c + '.jsonl'))):
+            for x in lines(f):
                 p = x.get('price') or {}
                 if p.get('currency') not in rate or not p.get('amount'): continue
                 n += 1
@@ -260,10 +312,11 @@ def convert(d, out):
         # Настоящие поиски весят больше случайных лотов: вещь с найденной рыночной ценой и сами дешёвые лоты с такими же модами.
         # Всё из одного поиска кладём в одну проверочную часть, иначе проверка обучения была бы нечестной.
         q = 0
-        for f in sorted(glob.glob(os.path.join(d, 'floor', '*.jsonl'))):
-            for l in open(f, encoding='utf-8'):
-                x = json.loads(l)
-                v = floor_price(x['lots'], rate)
+        for src in (x for f in sorted(glob.glob(os.path.join(d, 'floor', '*.jsonl*'))) for x in lines(f)), balanced(list(shared(os.path.join(d, 'shared.jsonl'), json.load(open(about))['league'] if os.path.exists(about) else None, rate))):
+            for x in src:
+                # цены старше двух недель - это уже другой рынок
+                if time.time() - x['time'] > 14 * 86400: continue
+                v = floor_price(x['lots'], rate) or x.get('price')
                 if not v: continue
                 q += 1
                 o.write(f"####\t{v:.6g}\t{x['cat']}\t{x['time']}\tq{q}\t5\n{x['text'].strip()}\n")

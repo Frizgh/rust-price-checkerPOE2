@@ -56,7 +56,7 @@ impl Cat {
             let b = if x.lower { x.max } else { x.min };
             def.map_or(s.cnt, |d| s.def[d]) as f32 * match (b, x.val) { (Some(b), Some(_)) => s.share(good(x, b)), _ => 1.0 }
         });
-        Some((c + 20.0 * prior) / (n + 20.0))
+        Some(((c + 20.0 * prior) / (n + 20.0)).clamp(0.0, 1.0))
     }
 }
 
@@ -105,6 +105,7 @@ impl Freq {
             let l = l[0] as usize;
             let name = String::from_utf8(take(l)?.to_vec()).ok()?;
             let mut c = Cat { n: u32::from_le_bytes(take(4)?.try_into().ok()?), ..Cat::default() };
+            let c_n = c.n;
             for d in 0..3 { c.def[d] = u32::from_le_bytes(take(4)?.try_into().ok()?); }
             for _ in 0..u16::from_le_bytes(take(2)?.try_into().ok()?) {
                 let l = take(1)?[0] as usize;
@@ -113,7 +114,7 @@ impl Freq {
                 for v in q.iter_mut() { *v = u16::from_le_bytes(take(2)?.try_into().ok()?) as u32; }
                 let m = take(1)?[0] as usize;
                 let steps: Vec<f32> = take(m * 4)?.chunks(4).map(|q| f32::from_le_bytes([q[0], q[1], q[2], q[3]])).collect();
-                if steps.iter().any(|v| !v.is_finite()) || steps.windows(2).any(|w| w[0] > w[1]) { return None; }
+                if steps.iter().any(|v| !v.is_finite() || v.abs() > 1e7) || q.iter().any(|c| *c > c_n.max(65535)) || steps.windows(2).any(|w| w[0] > w[1]) { return None; }
                 c.keys.insert(k, Seen { cnt: q[0], def: [q[1], q[2], q[3]], steps });
             }
             f.cats.insert(name, c);

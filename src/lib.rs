@@ -1,5 +1,6 @@
 pub mod json;
 pub mod data;
+pub mod base;
 pub mod item;
 pub mod rows;
 pub mod trade;

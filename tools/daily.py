@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Раз в день: забирает новое из общей базы, переучивает оценку и рассылает её людям без выпуска новой версии программы.
+
+  daily.py        всё по порядку
+  daily.py dry    то же, но ничего не публиковать
+
+Новая оценка уходит людям, только если на настоящих поисках она не хуже прежней. Журнал: snapshot/daily.log.
+Готовый `dev` (Linux) лежит в ~/.local/share/pricecheck: для ежедневной работы ни Rust, ни zig не нужны.
+"""
+import collections, fcntl, glob, json, os, re, subprocess, sys, tempfile, time, urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+import release, snapshot
+
+SNAP = os.path.join(ROOT, 'snapshot')
+DEV = os.path.expanduser('~/.local/share/pricecheck/dev')
+CONF = os.path.expanduser('~/.config/pricecheck')
+LAST = os.path.join(SNAP, 'metrics.json')
+REPO = release.HOME.split('github.com/')[1]
+# команда gh на этой машине зависает на хранилище паролей рабочего стола: токен лежит в её собственном файле
+ENV = {**os.environ, 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent', 'GH_PROMPT_DISABLED': '1'}
+
+
+def say(*a): print(time.strftime('%d.%m %H:%M:%S'), *a, flush=True)
+def run(*a, wait=900, ok=True):
+    r = subprocess.run(a, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=wait, env=ENV)
+    if ok and r.returncode: raise SystemExit(f'СТОП: {os.path.basename(a[0])} {a[1]}: {r.stdout[-400:]}')
+    return r.stdout
+
+
+def habits(path, people=3):
+    """Что люди включают и выключают против предложенного. Мнение одного-двух человек остальным не навязываем; человек - это один адрес,
+    и голос у него один на каждый мод: последний."""
+    vote = {}
+    with open(path, encoding='utf-8') as f: texts = json.load(f)
+    for src, kind, rows in texts:
+        for key, auto, on in rows:
+            if auto != on: vote[f'{kind}\t{key}', src] = on
+    up, down = collections.Counter(), collections.Counter()
+    for (k, _), on in vote.items(): (up if on else down)[k] += 1
+    return ''.join(f'{k}\t{min(up[k], 50)}\t{min(down[k], 50)}\t{min(up[k], 50)}\n' for k in sorted({*up, *down}) if up[k] + down[k] >= people)
+
+
+def main(dry):
+    # второй пересчёт одновременно с первым перемешал бы файлы на GitHub
+    lock = open(os.path.join(SNAP, 'daily.lock'), 'w')
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: say('пересчёт уже идёт'); return
+    try: learn(dry)
+    finally:
+        # вопросы сборщику нужны и тогда, когда новая оценка не подошла
+        if not dry: more()
+
+
+def learn(dry):
+    if os.path.exists(os.path.join(CONF, 'hub.url')): say('общая база:', run(sys.executable, os.path.join(ROOT, 'server/deploy.py'), 'pull', os.path.join(SNAP, 'shared.jsonl')).strip())
+    with tempfile.TemporaryDirectory(dir=SNAP) as t:
+        p = lambda n: os.path.join(t, n)
+        say(run(sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'text', SNAP, p('train.txt')).strip())
+        out = run(DEV, 'train', p('train.txt'), p('model.bin'))
+        real = {m[1]: (int(m[2]), float(m[3]), float(m[4])) for m in re.finditer(r'^(\w+) +по (\d+) настоящим поискам: ошибка ×([\d.]+), сдвиг ×([\d.]+)', out, re.M)}
+        for k, v in real.items(): say(f'{k}: поисков {v[0]}, ошибка ×{v[1]}, сдвиг ×{v[2]}')
+        # частоты модов - только по случайным лотам: в поисках моды выбраны нарочно
+        with open(p('train.txt'), encoding='utf-8') as f, open(p('plain.txt'), 'w', encoding='utf-8') as o: o.writelines('####\t' + x for x in f.read().split('####\t')[1:] if x.split('\n', 1)[0].count('\t') == 3)
+        run(DEV, 'freq', p('plain.txt'), p('freq.bin'))
+        # привычки людей: вид вещи узнаёт сама программа разбора
+        with open(p('checks.jsonl'), 'w', encoding='utf-8') as o:
+            for x in snapshot.shared(os.path.join(SNAP, 'shared.jsonl')): o.write(json.dumps({'who': x['src'], 'text': x['text'], 'rows': x['rows']}, ensure_ascii=False) + '\n')
+        run(DEV, 'kinds', p('checks.jsonl'), p('kinds.json'))
+        with open(p('picks.txt'), 'w', encoding='utf-8') as o: o.write(habits(p('kinds.json')))
+        # номер растёт всегда, даже если пересчитать дважды за час: файл с прежним номером люди второй раз не скачают
+        n = max(int(time.time() // 3600), last_base() + 1)
+        base = p(f'base-{n}.bin')
+        run(DEV, 'base', base, str(n), p('model.bin'), p('freq.bin'), p('picks.txt'))
+        say(run(DEV, 'base?', base, os.path.join(ROOT, 'tests/items')).strip().splitlines()[-1])
+        old = json.load(open(LAST)) if os.path.exists(LAST) else {}
+        # хуже - это заметно выросла ошибка, поехал уровень цен или вид вещей, который раньше оценивали, пропал из отчёта
+        worse = [k for k, v in old.items() if v[0] >= 20 and (k not in real or real[k][1] > v[1] * 1.25)] + [k for k, v in real.items() if v[0] >= 20 and not 0.55 <= v[2] <= 1.8]
+        if not real: worse = ['нет ни одного настоящего поиска']
+        if worse: say('стало хуже:', ', '.join(sorted(set(worse))), '- людям не отправляю'); return
+        if dry: say('проба: ничего не публикую'); return
+        publish(n, base)
+        with open(LAST, 'w') as f: json.dump(real, f)
+
+
+def current():
+    """Последний выпуск и его сводка, проверенная нашим же ключом."""
+    tag = json.loads(run('gh', 'release', 'view', '--repo', REPO, '--json', 'tagName', wait=60))['tagName']
+    with urllib.request.urlopen(f'{release.HOME}/releases/download/{tag}/feed.txt', timeout=60) as x: text = x.read().decode()
+    release.need(release.check(text), 'сводка на GitHub подписана не нами')
+    release.need(f'\nversion={tag[1:]}\n' in text, 'сводка не от последнего выпуска')
+    return tag, text
+
+
+def last_base():
+    m = re.search(r'^base=(\d+)$', current()[1], re.M)
+    return int(m[1]) if m else 0
+
+
+def publish(n, base):
+    """Кладёт базу в последний выпуск и переподписывает сводку. Сначала файл, потом сводка: программа не увидит ссылку в пустоту."""
+    tag, text = current()
+    keep = [l for l in text.splitlines() if not l.startswith(('sig=', 'base'))]
+    new = '\n'.join(keep + release.base_lines(n, base, f'{release.HOME}/releases/download/{tag}')) + '\n'
+    new += f'sig={release.sign(new)}\n'
+    release.need(release.check(new), 'новая сводка не подписалась')
+    feed = os.path.join(os.path.dirname(base), 'feed.txt')
+    with open(feed, 'w', encoding='utf-8', newline='\n') as f: f.write(new)
+    run('gh', 'release', 'upload', tag, base, '--repo', REPO, wait=180)
+    run('gh', 'release', 'upload', tag, feed, '--repo', REPO, '--clobber', wait=180)
+    # прошлую базу оставляем: кто-то мог прочитать прежнюю сводку минуту назад
+    names = sorted((a['name'] for a in json.loads(run('gh', 'release', 'view', tag, '--repo', REPO, '--json', 'assets', wait=60))['assets'] if a['name'].startswith('base-')), reverse=True)
+    for x in names[2:]: run('gh', 'release', 'delete-asset', tag, x, '--repo', REPO, '--yes', wait=60, ok=False)
+    say('разослана база', n, 'к выпуску', tag)
+
+
+def more():
+    """Вопросы на следующие сутки: тем видам вещей, где настоящих поисков меньше всего. Сборщик один, второго не запускаем."""
+    if 'snapshot.py asks' in run('ps', '-eo', 'args', ok=False): say('сбор ещё идёт'); return
+    have = collections.Counter({c: 0 for c in snapshot.CATS})
+    for f in glob.glob(os.path.join(SNAP, 'floor', '*.jsonl*')): have[os.path.basename(f).split('.jsonl')[0].replace('.old', '')] += sum(1 for _ in snapshot.lines(f))
+    share = {c: 1 / (30 + have[c]) * (4 if c == 'map.tablet' else 2 if c in ('jewel', 'accessory.ring', 'accessory.amulet', 'accessory.belt') else 1) for c in have}
+    total = sum(share.values())
+    with tempfile.NamedTemporaryFile('w', dir=SNAP, suffix='.txt', delete=False) as t: pass
+    run(sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'text', SNAP, t.name)
+    out = subprocess.run([DEV, 'asks', t.name] + [f'{c}:{max(5, round(1400 * s / total))}' for c, s in share.items()], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=300)
+    os.remove(t.name)
+    if out.returncode or not out.stdout: say('вопросы не составились'); return
+    out = out.stdout.splitlines(True)
+    import random
+    random.shuffle(out)
+    src = os.path.join(SNAP, 'asks.jsonl')
+    with open(src, 'w', encoding='utf-8') as o: o.writelines(out)
+    log = open(os.path.join(SNAP, 'collect.log'), 'a')
+    subprocess.Popen([sys.executable, os.path.join(ROOT, 'tools/snapshot.py'), 'asks', SNAP, src], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    say('новых вопросов', len(out))
+
+
+if __name__ == '__main__': main(sys.argv[1:] == ['dry'])

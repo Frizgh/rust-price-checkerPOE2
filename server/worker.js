@@ -6,7 +6,7 @@
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS asks (w INTEGER NOT NULL, k INTEGER NOT NULL, who TEXT NOT NULL, src TEXT NOT NULL, t INTEGER NOT NULL, nums TEXT NOT NULL, price TEXT NOT NULL, total INTEGER NOT NULL, PRIMARY KEY (w, k, who)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS asks_who ON asks (who);
-CREATE TABLE IF NOT EXISTS raw (id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, who TEXT NOT NULL, ver TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS raw (id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, who TEXT NOT NULL, src TEXT NOT NULL, ver TEXT NOT NULL, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS raw_who ON raw (who);
 CREATE TABLE IF NOT EXISTS seen (day INTEGER NOT NULL, ip TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, ip)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gone (who TEXT PRIMARY KEY, t INTEGER NOT NULL) WITHOUT ROWID;
@@ -90,7 +90,7 @@ async function add(req, env, now) {
     // цена по слишком широкому или неполному поиску другим не годится, но для обучения пригодится
     // один человек - один ответ на вопрос, последний: сотней повторов чужие ответы не вытеснить
     if (c.good) q.push(env.DB.prepare('INSERT INTO asks (w, k, who, src, t, nums, price, total) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (w, k, who) DO UPDATE SET src = ?4, t = ?5, nums = ?6, price = ?7, total = ?8 WHERE ?5 >= t').bind(c.w, c.k, who, ip, c.t, c.nums, c.price, c.total));
-    if (c.x) q.push(env.DB.prepare('INSERT INTO raw (t, who, ver, body) VALUES (?, ?, ?, ?)').bind(c.t, who, b.v, JSON.stringify({ n: c.nums, p: c.price, total: c.total, good: c.good ? 1 : 0, x: c.x })));
+    if (c.x) q.push(env.DB.prepare('INSERT INTO raw (t, who, src, ver, body) VALUES (?, ?, ?, ?, ?)').bind(c.t, who, ip, b.v, JSON.stringify({ n: c.nums, p: c.price, total: c.total, good: c.good ? 1 : 0, x: c.x })));
   }
   await env.DB.batch(q);
   return answer({ ok: good.length });
@@ -129,7 +129,7 @@ async function pull(req, url, env) {
   if (!env.KEY || env.KEY.length < 24 || !await same(req.headers.get('authorization') || '', 'Bearer ' + env.KEY)) return answer({ error: 'no' }, 403);
   if (url.searchParams.has('gone')) return answer((await env.DB.prepare('SELECT who FROM gone').all()).results.map(x => x.who).join('\n'));
   const after = +(url.searchParams.get('after') || 0);
-  const r = await env.DB.prepare('SELECT id, t, who, ver, body FROM raw WHERE id > ? ORDER BY id LIMIT 200').bind(Number.isInteger(after) ? after : 0).all();
+  const r = await env.DB.prepare('SELECT id, t, who, src, ver, body FROM raw WHERE id > ? ORDER BY id LIMIT 200').bind(Number.isInteger(after) ? after : 0).all();
   return answer(r.results.map(x => JSON.stringify(x)).join('\n'));
 }
 

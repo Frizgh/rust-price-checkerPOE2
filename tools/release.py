@@ -63,7 +63,14 @@ def check(text):
         return subprocess.run(['openssl', 'dgst', '-sha256', '-verify', t + '/k.pem', '-signature', t + '/s.der', t + '/m'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
-def feed(version, exe, base_url, share=''):
+def base_lines(i, f, base_url):
+    """Строки сводки о базе цен."""
+    d = open(f, 'rb').read()
+    need(d[:4] == b'PCB1' and int.from_bytes(d[4:8], 'little') == int(i), 'номер в базе цен не тот')
+    return [f'base={i}', f'base_url={base_url}/{os.path.basename(f)}', f'base_size={len(d)}', f'base_sha256={hashlib.sha256(d).hexdigest()}']
+
+
+def feed(version, exe, base_url, share='', base=None):
     need(re.fullmatch(r'\d+\.\d+\.\d+', version), 'версия должна быть вида 1.2.3')
     for u in (base_url, share, os.path.basename(exe)): need(re.fullmatch(r'[\w./:-]*', u, re.A), 'лишние знаки в адресе: ' + u)
     b = open(exe, 'rb').read()
@@ -72,6 +79,7 @@ def feed(version, exe, base_url, share=''):
     need(f'FileVersion\0{version}\0'.encode('utf-16-le') in b.replace('FileVersion\0\0'.encode('utf-16-le'), 'FileVersion\0'.encode('utf-16-le')), f'в файле нет версии {version}')
     t = f'PriceCheck feed 1\nversion={version}\nexe_url={base_url}/{os.path.basename(exe)}\nexe_size={len(b)}\nexe_sha256={hashlib.sha256(b).hexdigest()}\n'
     if share: t += f'share={share}\n'
+    if base: t += '\n'.join(base_lines(*base, base_url)) + '\n'
     t += f'sig={sign(t)}\n'
     need(check(t), 'подпись не сходится с ключом, вшитым в программу')
     return t
