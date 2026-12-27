@@ -1,0 +1,19 @@
+Item Class: Tablet
+Rarity: Rare
+Transcendental League
+Overseer Tablet
+--------
+Item Level: 78
+--------
+{ Implicit Modifier }
+Empowers the Map Boss of a Map 
+2 uses remaining
+--------
+{ Prefix Modifier "Elevated" (Tier: 1) }
+12% increased Experience gain in Map
+{ Suffix Modifier "of Pathways" (Tier: 1) }
+22% increased Quantity of Waystones dropped by Map Bosses
+{ Prefix Modifier "Azmeri's" (Tier: 1) }
+Map contains 1 additional Azmeri Spirit
+{ Suffix Modifier "of Wisps" (Tier: 1) }
+Map contains 2 additional Azmeri Spirits

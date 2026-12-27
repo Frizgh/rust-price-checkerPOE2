@@ -1,0 +1,8 @@
+target/
+snapshot/
+PLAN.md
+PriceCheck.exe
+*.new-version
+*.old-version
+*.bad-version
+__pycache__/

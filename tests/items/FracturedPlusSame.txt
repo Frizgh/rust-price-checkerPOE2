@@ -1,0 +1,24 @@
+Item Class: Bows
+Rarity: Rare
+Storm Mark
+Obliterator Bow
+--------
+Physical Damage: 168-311 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.15
+--------
+Requires: Level 78, 156 Dex
+--------
+Item Level: 81
+--------
+{ Implicit Modifier }
+Bow Rain Skills fire 50% increased number of Projectiles
+--------
+{ Fractured Prefix Modifier "Tyrannical" (Tier: 2) — Damage, Physical, Attack }
+164(155-169)% increased Physical Damage
+{ Prefix Modifier "Dictator's" (Tier: 1) — Damage, Physical, Attack }
+78(75-79)% increased Physical Damage
++176(175-200) to Accuracy Rating
+--------
+Fractured Item
+--------

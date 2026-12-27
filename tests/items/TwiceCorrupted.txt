@@ -1,0 +1,40 @@
+Item Class: Crossbows
+Rarity: Rare
+Storm Core
+Tense Crossbow
+--------
+Quality: +20% (augmented)
+Physical Damage: 12-40 (augmented)
+Lightning Damage: 3-181 (lightning)
+Critical Hit Chance: 5.60% (augmented)
+Attacks per Second: 1.70 (augmented)
+Reload Time: 0.80 (augmented)
+--------
+Requires: Level 20, 30 Str, 30 Dex
+--------
+Sockets: S S
+--------
+Item Level: 81
+--------
+{ Corruption Enhancement — Damage, Elemental, Lightning, Attack }
+Adds 2(1-3) to 141(131-141) Lightning Damage
+{ Corruption Enhancement — Damage, Elemental, Attack }
+133(120-150)% increased Elemental Damage with Attacks
+--------
+80% increased Elemental Damage with Attacks (rune)
+--------
+{ Implicit Modifier }
+22(20-30)% increased Bolt Speed
+--------
+{ Fractured Prefix Modifier "Snapping" (Tier: 8) — Damage, Elemental, Lightning, Attack }
+Adds 1(1-3) to 40(28-40) Lightning Damage
+{ Prefix Modifier "Chilled" (Tier: 9) — Damage, Elemental, Cold, Attack }
+Adds 6(5-8) to 8(8-13) Cold Damage
+{ Suffix Modifier "of Skill" (Tier: 5) — Attack, Speed }
+5(5-7)% increased Attack Speed
+{ Suffix Modifier "of Menace" (Tier: 6) — Attack, Critical }
+12(10-16)% increased Critical Hit Chance
+--------
+Twice Corrupted
+--------
+Fractured Item
