@@ -273,6 +273,16 @@ class Tablets:
         return base, o
 
 
+def append(path, x):
+    """Дописывает строку в сжатый файл целиком или никак: на заполненном диске оборванный кусок закрыл бы всё, что записано после него."""
+    b, size = gzip.compress((json.dumps(x, ensure_ascii=False) + '\n').encode()), os.path.getsize(path) if os.path.exists(path) else 0
+    try:
+        with open(path, 'ab') as o: o.write(b)
+    except OSError:
+        os.truncate(path, size)
+        raise
+
+
 def explore(d):
     """Без остановки: на каждые два вопроса о табличках - один о вещах других видов."""
     os.makedirs(os.path.join(d, 'floor'), exist_ok=True)
@@ -317,10 +327,11 @@ def explore(d):
                 y = slim(x, q['cat']); it = y.pop('item'); y['text'] = text(it, q['cat']); lots.append(y)
                 if q['cat'] == 'map.tablet' and learn(tab.mods, it): keep_mods(d, tab.mods)
         price = floor_price(lots, rate)
-        # один-два лота - ещё не цена, перебирать от них тройки незачем
-        if base: tab.note(base, ks, price if len({y['acc'] for y in lots}) >= 3 else None, r.get('total') or 0)
-        with gzip.open(os.path.join(d, 'floor', q['cat'] + '.jsonl.gz'), 'at', encoding='utf-8') as o:
-            o.write(json.dumps({'time': now, 'league': league, **q, 'total': r.get('total'), 'rate': {k: round(v, 7) for k, v in rate.items()}, 'lots': lots}, ensure_ascii=False) + '\n')
+        try:
+            append(os.path.join(d, 'floor', q['cat'] + '.jsonl.gz'), {'time': now, 'league': league, **q, 'total': r.get('total'), 'rate': {k: round(v, 7) for k, v in rate.items()}, 'lots': lots})
+            # один-два лота - ещё не цена, перебирать от них тройки незачем
+            if base: tab.note(base, ks, price if len({y['acc'] for y in lots}) >= 3 else None, r.get('total') or 0)
+        except OSError as e: print('не записалось', e, flush=True); time.sleep(600); continue
         print(time.strftime('%H:%M:%S'), q['cat'], 'нашлось', r.get('total'), 'цена', price and round(price, 2), '| в плане', len(plan), '|', base or '', ' + '.join(s for _, s in tab.words(base, ks)[1]) if base else '', flush=True)
 
 
