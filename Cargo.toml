@@ -1,6 +1,6 @@
 [package]
 name = "pricecheck"
-version = "1.1.5"
+version = "1.1.6"
 edition = "2021"
 description = "Лёгкий прайс-чекер для Path of Exile 2"
 

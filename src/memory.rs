@@ -7,7 +7,17 @@ use crate::rows::{Kind, Row, Rows, Q};
 use crate::trade::Verdict;
 
 /// Короткий номер строки: в памяти лежат тысячи номеров модов, целиком они не нужны.
-pub fn hash(s: &str) -> u32 { s.bytes().fold(0x811c_9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) }
+pub const fn hash(s: &str) -> u32 {
+    let (b, mut h, mut i) = (s.as_bytes(), 0x811c_9dc5u32, 0);
+    while i < b.len() { h = (h ^ b[i] as u32).wrapping_mul(0x0100_0193); i += 1; }
+    h
+}
+/// Числа, где и единица - уже другая вещь: тир карты, уровень камня умения, уровень области.
+const TIER: u32 = hash("map_filters.map_tier");
+const GEM: u32 = hash("misc_filters.gem_level");
+const AREA: u32 = hash("misc_filters.area_level");
+fn exact(id: u32) -> bool { matches!(id, TIER | GEM | AREA) }
+fn same(a: f32, b: f32) -> bool { a == b || a.is_nan() && b.is_nan() }
 
 /// Вопрос к трейду без оформления: что ищем (вид, база, редкость, настройки списка) и какие числа требуем.
 #[derive(Debug, Clone, Default)]
@@ -65,7 +75,7 @@ impl Sign {
         if self.what != o.what || self.partial != o.partial || self.nums.len() != o.nums.len() { return None; }
         let mut d = 0.0f32;
         for (a, b) in self.nums.iter().zip(&o.nums) {
-            if a.id != b.id { return None; }
+            if a.id != b.id || exact(a.id) && !(same(a.lo, b.lo) && same(a.hi, b.hi)) { return None; }
             for (x, y) in [(a.lo, b.lo), (a.hi, b.hi)] {
                 if x.is_nan() && y.is_nan() { continue; }
                 if x.is_nan() || y.is_nan() { return None; }
@@ -131,8 +141,7 @@ impl Memory {
             rows.iter().any(|r| r.0 == q.id && match r.1 {
                 None => q.lo.is_nan() && q.hi.is_nan(),
                 // семь сотых - это округления и «почти тот же ролл»
-                Some(v) if r.2 => q.hi.is_nan() || v <= q.hi + q.hi.abs() * 0.07,
-                Some(v) => q.lo.is_nan() || v >= q.lo - q.lo.abs() * 0.07,
+                Some(v) => { let k = if exact(q.id) { 0.0 } else { 0.07 }; (q.lo.is_nan() || v >= q.lo - q.lo.abs() * k) && (q.hi.is_nan() || v <= q.hi + q.hi.abs() * k) }
             })
         }))
     }
@@ -143,7 +152,7 @@ impl Memory {
         for n in self.notes.iter().filter(|n| n.good && n.ask.what == ask.what && !n.ask.partial && !ask.partial && n.ask.nums.len() == ask.nums.len() && n.time <= now + 600 && now.saturating_sub(n.time) < self.keep) {
             let mut near = 1.0f32;
             let fits = n.ask.nums.iter().zip(&ask.nums).all(|(q, a)| {
-                if q.id != a.id || q.lo.is_nan() != a.lo.is_nan() || q.hi.is_nan() != a.hi.is_nan() { return false; }
+                if q.id != a.id || q.lo.is_nan() != a.lo.is_nan() || q.hi.is_nan() != a.hi.is_nan() || exact(q.id) && !(same(q.lo, a.lo) && same(q.hi, a.hi)) { return false; }
                 if !a.lo.is_nan() { let r = q.lo / a.lo; if a.lo > 0.0 { if !(0.5..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.lo != a.lo { return false; } }
                 if !a.hi.is_nan() { let r = a.hi / q.hi; if a.hi > 0.0 { if !(0.5..=1.07).contains(&r) { return false; } near = near.min(r); } else if q.hi != a.hi { return false; } }
                 true

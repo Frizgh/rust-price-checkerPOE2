@@ -1883,6 +1883,39 @@ mod tests {
     }
 
     #[test]
+    fn waystones_are_told_apart_by_tier_and_number_of_mods() {
+        let map = include_str!("../tests/items/Map8Mod.txt");
+        let at = |a: &App, l: &str| a.view.as_ref().unwrap().rows.list.iter().position(|r| r.label == l).unwrap_or_else(|| panic!("нет строки {l}"));
+        let ask = |a: &App| { let v = a.view.as_ref().unwrap(); trade::query(&v.item, &v.rows, &a.db, v.opts, 0) };
+        let mut a = app();
+        a.on_item(map, T0);
+        let i = at(&a, "Modifiers");
+        let r = &a.view.as_ref().unwrap().rows.list[i];
+        assert!(r.on && r.min == Some(8.0) && !r.hidden && r.text == "8");
+        let eight = "{\"id\":\"pseudo.pseudo_number_of_affix_mods\",\"value\":{\"min\":8}}";
+        assert!(ask(&a).contains(eight), "{}", ask(&a));
+        // «шире» число модов не дробит, а выключить и поправить его можно, как любую строку
+        a.act(Act::Mode(1), T0); assert!(ask(&a).contains(eight)); a.act(Act::Mode(0), T0);
+        a.act(Act::Row(i), T0); assert!(!ask(&a).contains("affix_mods")); a.act(Act::Row(i), T0);
+        searched(&mut a, T0, 1.0, 362);
+        // такая же карта другого тира - другая вещь, хотя 15 и 16 отличаются всего на 7%
+        for (tier, same) in [("(Tier 15)", true), ("(Tier 16)", false), ("(Tier 14)", false)] {
+            a.hide();
+            a.on_item(&map.replace("Tranquil", "Other").replace("(Tier 15)", tier), T0 + 60_000);
+            assert_eq!(a.view.as_ref().unwrap().known.is_some(), same, "{tier}");
+        }
+        // шесть модов - обычная карта: число показываем, но само оно не отмечено, и цена карты с восемью модами ей не достаётся
+        let six: String = { let p: Vec<&str> = map.split("{ Suffix").collect(); format!("{}{{ Suffix{}{{ Suffix{}", p[0], p[1], p[4]) };
+        let mut b = app();
+        b.on_item(&six, T0);
+        let r = &b.view.as_ref().unwrap().rows.list[at(&b, "Modifiers")];
+        assert!(!r.on && r.min == Some(6.0));
+        a.hide(); a.taste = Taste::default();
+        a.on_item(&six, T0 + 120_000);
+        assert!(a.view.as_ref().unwrap().known.is_none());
+    }
+
+    #[test]
     fn numbers_go_out_as_written() {
         // «12% increased Effectiveness» уходило как «не меньше -12»: под такой фильтр подходит любая табличка с этим модом
         let mut a = app();

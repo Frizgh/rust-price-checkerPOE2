@@ -241,6 +241,10 @@ pub fn build(it: &Item, db: &Db, k: &Known) -> Rows {
             let good = match id { "map_packsize" | "map_magic_monsters" => 20, "map_bonus" => 100, _ => 40 };
             if v > 0 { let mut x = prop(2, n, v as f32, "%", "map_filters", id); x.text = format!("+{v}%"); x.on = v >= good; r.push(x); }
         }
+        // Число модов: 7 и 8 бывает только после порчи. Проверено 27.12.2026: карты с восемью модами стоят от 0.17 див, с семью от 0.03,
+        // а с теми же числами без этого условия находятся шестимодовые по 0.01.
+        let n = it.count(Gen::Prefix) + it.count(Gen::Suffix);
+        if n > 0 { let mut x = blank(Kind::Prop, 2, "Modifiers", n.to_string()); x.val = Some(n as f32); x.min = x.val; x.on = n >= 7; x.q = Q::Stat(vec!["pseudo.pseudo_number_of_affix_mods".into()]); r.push(x); }
     }
     if let Some(l) = it.gem_level.filter(|_| cat.starts_with("gem.")) { let mut x = prop(2, "Level", l as f32, "", "misc_filters", "gem_level"); x.on = l >= 18; r.push(x); }
     if cat.starts_with("gem.") && it.sockets > 0 { let mut x = prop(2, "Sockets", it.sockets as f32, "", "misc_filters", "gem_sockets"); x.on = it.sockets >= 4; r.push(x); }
@@ -727,7 +731,7 @@ pub fn roll(x: &Row) -> Option<f32> { x.tier.strip_suffix('%').and_then(|t| t.pa
 pub fn spread(r: &mut Rows, p: f32) {
     for x in r.list.iter_mut() {
         let Some(v) = x.val else { continue };
-        if matches!(x.label.as_str(), "Item Level" | "Rune Sockets" | "Waystone Tier" | "Requires Level" | "Sockets" | "Level") || x.stat == u16::MAX - 10 { continue; }
+        if matches!(x.label.as_str(), "Item Level" | "Rune Sockets" | "Waystone Tier" | "Modifiers" | "Requires Level" | "Sockets" | "Level") || x.stat == u16::MAX - 10 { continue; }
         let d = v.abs() * p;
         // Крупные числа округляем в безопасную сторону. Мелкие целые («+4 к уровню умений», «2 духа») дробными не бывают:
         // на 10% слабее, чем +4, - это всё те же +4, а не 3.6
