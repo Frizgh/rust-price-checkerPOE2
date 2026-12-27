@@ -273,6 +273,8 @@ fn png(path: &str, w: i32, h: i32, px: &[u32]) {
 fn draw(a: &[String]) {
     use pricecheck::{app::{App, Config}, ui::Act, ninja::Ninja};
     let mut app = App::new(Config::default());
+    // HUB=1 - общая база есть, но согласия ещё не спрашивали; HUB=2 - согласился
+    if let Ok(h) = std::env::var("HUB") { app.cfg.hub = "https://hub.example/v1".into(); app.cfg.share = (h == "2") as u8; app.cfg.id = "00000000000000aa".into(); }
     let dir = std::env::var("PC").unwrap_or_default();
     if let Ok(s) = std::fs::read_to_string(format!("{dir}/ninja.txt")) { app.ninja = Ninja::load(&s).unwrap(); app.ninja.time = 1_798_320_600; }
     let now = 1_798_320_600_000u64;

@@ -18,6 +18,9 @@ pub struct Sign { pub what: u32, /// Какие условия без чисел
 #[derive(Debug, Clone, Copy)]
 pub struct Num { pub id: u32, pub lo: f32, pub hi: f32, pub tight: bool }
 
+/// Один и тот же вопрос с теми же числами.
+impl PartialEq for Sign { fn eq(&self, o: &Sign) -> bool { self.near(o) == Some(0.0) } }
+
 impl Sign {
     pub fn read(league: &str, body: &str) -> Option<Sign> {
         let j = J::parse(body)?;
@@ -105,6 +108,10 @@ impl Memory {
         }
         best.map(|b| b.1)
     }
+    /// Прежние поиски, все моды которых есть и на этой вещи, от новых к старым. `ids` - номера всех её строк.
+    pub fn fits<'a>(&'a self, ids: &'a [u32], now: u64) -> impl Iterator<Item = &'a Note> {
+        self.notes.iter().rev().filter(move |n| n.good && !n.ask.partial && n.time <= now + 600 && now.saturating_sub(n.time) < FRESH && !n.ask.nums.is_empty() && n.ask.nums.iter().all(|q| ids.contains(&q.id)))
+    }
     /// Последний поиск ровно этой же вещи.
     pub fn same_item(&self, text: &str) -> Option<&Note> { let h = hash(text); self.notes.iter().rev().find(|n| n.text == h) }
 }
@@ -163,6 +170,9 @@ pub fn force(x: &Row, it: &Item, db: &Db) -> f32 {
     let best = it.class.and_then(|c| db.best(c, x.stat, x.tier_gen)).map_or(0.0, |b| b.max.abs());
     if best > 0.0 { (v.abs() / best).min(1.2) } else { 1.0 }
 }
+
+/// Номер строки в вопросе к трейду; None - строка чисел не требует.
+pub fn id(x: &Row) -> Option<String> { match &x.q { Q::Num(g, k) => Some(format!("{g}.{k}")), Q::Stat(ids) if !ids.is_empty() => Some(ids.join("|")), _ => None } }
 
 /// Возвращает окну галочки и числа из прежнего вопроса к трейду. `nums` - брать ли и числа.
 pub fn put_back(r: &mut Rows, ask: &Sign, nums: bool) {

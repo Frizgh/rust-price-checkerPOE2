@@ -7,6 +7,7 @@ pub mod estimate;
 pub mod forge;
 pub mod freq;
 pub mod memory;
+pub mod share;
 pub mod update;
 pub mod canvas;
 pub mod lang;

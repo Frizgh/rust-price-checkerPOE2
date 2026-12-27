@@ -44,9 +44,11 @@ pub enum Page { Item, Settings, History, Message(String) }
 
 /// Полоса внизу окна: программа обновилась; вышла версия, которую сама поставить не смогла.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Strip { None, News, Manual(String) }
+pub enum Strip { None, News, Manual(String), /// Делиться ли проверками с общей базой
+    Ask }
 
-pub struct Settings { pub key: String, pub waiting_key: bool, pub mini: String, pub auto: bool, pub scale: f32, pub autostart: bool, pub restore: bool, pub focus: bool, pub update: bool, pub lang: Lang }
+pub struct Settings { pub key: String, pub waiting_key: bool, pub mini: String, pub auto: bool, pub scale: f32, pub autostart: bool, pub restore: bool, pub focus: bool, pub update: bool, /// None - общей базы нет, и спрашивать не о чем
+    pub share: Option<bool>, pub lang: Lang }
 
 pub struct View {
     pub page: Page, pub strip: Strip, pub item: Item, pub rows: Rows, pub mode: u8, pub show_hidden: bool, pub est_open: bool, pub guess: Option<Guess>, pub learned: bool,
@@ -60,8 +62,9 @@ pub struct View {
     pub loose: bool, /// Заготовка под крафт: своей оценки для неё нет
     pub craft: bool, /// Сколько лотов найдёт поиск по прикидке (log10); видно до запроса
     pub expect: Option<f32>, /// Что было выбрано, когда окно открылось или после прошлого поиска; игрок уже искал; поиск ничего не нашёл
-    pub auto: Vec<bool>, pub auto_base: bool, pub noted: bool, pub empty: bool, /// Цена из прежнего поиска по этим же модам и сколько минут назад он был
-    pub known: Option<(Verdict, u32)>,
+    pub auto: Vec<bool>, /// Что предложила программа: с этим сравнивает общая база
+    pub offer: Vec<bool>, pub auto_base: bool, pub noted: bool, pub empty: bool, /// Цена из прежнего поиска по этим же модам, сколько минут назад он был и сколько людей её нашли; 0 - вы сами
+    pub known: Option<(Verdict, u32, u32)>,
     pub opts: Opts, pub menu: Option<u8>, pub edit: Option<Edit>, pub hover: Act, pub fly: bool, pub scroll: f32, pub league: String, pub leagues: Vec<String>, pub lang: Lang,
     /// Экзалтов и хаосов в одном дивайне
     pub ex: f32, pub chaos: f32, pub settings: Settings, pub history: Vec<HistRow>, pub copied: bool, pub hist_scroll: f32,
@@ -162,6 +165,11 @@ pub fn price(v: f32) -> String {
 }
 
 fn rarity_color(r: Rarity) -> Rgba { match r { Rarity::Magic => 0xFF8888FF, Rarity::Rare => 0xFFFFF35C, Rarity::Unique => 0xFFF87A2A, Rarity::Currency => 0xFFC2B493, Rarity::Gem => 0xFF1BA29B, _ => 0xFFC8C8C8 } }
+/// «1 игрок», «3 игрока», «5 игроков».
+fn players(l: Lang, n: u32) -> String {
+    if l == Lang::En { return format!("{n} player{}", if n == 1 { "" } else { "s" }); }
+    format!("{n} {}", if n % 100 / 10 == 1 { "игроков" } else { match n % 10 { 1 => "игрок", 2..=4 => "игрока", _ => "игроков" } })
+}
 fn tier_color(g: Gen, unique: bool) -> Rgba { if unique { 0xFFB08CC1 } else { match g { Gen::Prefix => 0xFFD0605A, Gen::Suffix => 0xFF6FA3D0, _ => DIM } } }
 
 impl View {
@@ -413,7 +421,7 @@ impl View {
         let mut y = top;
         p.rect(12.0, top, 400.0, self.est_height, 0xF2171513);
         p.frame(12.0, top, 400.0, self.est_height, EDGE);
-        p.center(Font::Bold, 13.0, W_MAIN / 2.0, y + 19.0, 0xFFF3E7CF, t(l, if self.verdict.is_some() { if self.phase == Phase::Idle { W::by_before } else { W::by_trade } } else if self.known.is_some() { W::by_memory } else { W::est }));
+        p.center(Font::Bold, 13.0, W_MAIN / 2.0, y + 19.0, 0xFFF3E7CF, t(l, if self.verdict.is_some() { if self.phase == Phase::Idle { W::by_before } else { W::by_trade } } else if let Some(k) = &self.known { if k.2 > 0 { W::by_common } else { W::by_memory } } else { W::est }));
         // стрелка на той стороне, где выезжает панель «что влияет на цену»
         if !self.parts().is_empty() {
             let (left, hot) = (self.side < 0, self.hover == Act::EstOpen);
@@ -431,11 +439,12 @@ impl View {
             y = self.trust(p, y, if least { 0 } else { v.conf }, "");
             if v.baits > 0 { note.push((DIM, format!("{} {}", t(l, W::baits), v.baits))); }
             if v.stale { note.push((ORANGE, t(l, W::stale).to_string())); }
-        } else if let Some((k, age)) = &self.known {
+        } else if let Some((k, age, people)) = &self.known {
             // такое вы уже искали: настоящая цена вместо догадки, а сколько ей времени - рядом
             y = self.three(p, y, [(W::fast, k.quick), (W::market, k.div), (W::slow, k.hi.max(k.div))], false);
             let conf = if *age > 2160 { 0 } else if *age > 720 { k.conf.min(1) } else { k.conf };
-            y = self.trust(p, y, conf, &format!("{} {}", self.ago(*age as i64), t(l, W::ago)));
+            let when = format!("{} {}", self.ago(*age as i64), t(l, W::ago));
+            y = self.trust(p, y, conf, &if *people > 0 { format!("{}, {when}", players(l, *people)) } else { when });
             if k.stale { note.push((ORANGE, t(l, W::stale).to_string())); }
         } else if let Some(q) = &self.quote {
             y = self.one(p, y, q.div);
@@ -732,10 +741,10 @@ impl View {
         // первое число - номер настройки для клика: порядок строк можно менять свободно
         let rows = [
             (0u8, W::s_key, if s.waiting_key { t(l, W::s_press).to_string() } else { s.key.clone() }), (1, W::s_mini, s.mini.clone()), (2, W::s_league, self.league.clone()), (3, W::s_auto, b(s.auto)), (4, W::s_scale, format!("{}%", (s.scale * 100.0).round())),
-            (5, W::s_lang, if l == Lang::Ru { "Русский".into() } else { "English".into() }), (6, W::s_clip, b(s.restore)), (7, W::s_start, b(s.autostart)), (8, W::s_focus, b(s.focus)), (10, W::s_update, b(s.update)), (9, W::s_reset, String::new()),
+            (5, W::s_lang, if l == Lang::Ru { "Русский".into() } else { "English".into() }), (6, W::s_clip, b(s.restore)), (7, W::s_start, b(s.autostart)), (8, W::s_focus, b(s.focus)), (10, W::s_update, b(s.update)), (13, W::s_share, b(s.share == Some(true))), (9, W::s_reset, String::new()),
         ];
         let on = crate::update::ON;
-        let rows: Vec<_> = rows.into_iter().filter(|r| on || r.0 != 10).collect();
+        let rows: Vec<_> = rows.into_iter().filter(|r| (on || r.0 != 10) && (s.share.is_some() || r.0 != 13)).collect();
         let h = 40.0 + rows.len() as f32 * 34.0 + 66.0;
         p.rect(12.0, top, 400.0, h, BODY); p.frame(12.0, top, 400.0, h, EDGE);
         p.center(Font::Item, 18.0, W_MAIN / 2.0, top + 25.0, 0xFFF3E7CF, t(l, W::settings));
@@ -816,6 +825,7 @@ impl View {
         let (s, first, second) = match &self.strip {
             Strip::None => return y,
             Strip::News => (format!("{} {}. {}", t(l, W::updated), crate::update::VERSION, crate::update::NEWS[l as usize & 1]), W::got_it, None),
+            Strip::Ask => (t(l, W::ask_share).to_string(), W::ask_yes, Some(W::ask_no)),
             Strip::Manual(v) => (format!("{} {v}. {}", t(l, W::new_version), t(l, W::cant_update)), W::download, Some(W::later)),
         };
         let bw: Vec<(W, bool, f32)> = [(Some(first), true), (second, false)].into_iter().filter_map(|(w, a)| w.map(|w| (w, a, 0.0))).map(|(w, a, _)| (w, a, p.width(Font::Bold, 12.0, t(l, w)) + 22.0)).collect();

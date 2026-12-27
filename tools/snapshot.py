@@ -7,7 +7,7 @@
                                      вопросы готовит `dev asks`
   snapshot.py text ПАПКА выход.txt   превращает лоты в текст предметов, как из игры, для `dev train`
 
-Сбор медленный нарочно: один запрос в 41 секунду. Трейд, кроме объявленных лимитов, банит на 10 минут
+Сбор медленный нарочно: один запрос в 52 секунды. Трейд, кроме объявленных лимитов, банит на 10 минут
 примерно после 15 просмотров лотов за 10 минут. Имена продавцов не сохраняются, только короткий хеш,
 чтобы не считать одного продавца много раз.
 """
@@ -28,7 +28,7 @@ CLASS = {'weapon.bow': 'Bows', 'weapon.crossbow': 'Crossbows', 'weapon.spear': '
          'accessory.belt': 'Belts', 'jewel': 'Jewels', 'map.tablet': 'Tablet'}
 KEEP = ('name', 'typeLine', 'baseType', 'rarity', 'ilvl', 'identified', 'corrupted', 'sanctified', 'fractured', 'desecrated', 'mirrored', 'duplicated', 'properties', 'requirements', 'sockets', 'grantedSkills')
 MODS = ('explicitMods', 'implicitMods', 'fracturedMods', 'desecratedMods', 'craftedMods', 'runeMods', 'enchantMods')
-GAP = 41.0
+GAP = 52.0
 last = [0.0, 0.0]
 
 
@@ -231,6 +231,19 @@ def text(i, cat):
     return '\n'.join(out)
 
 
+def floor_price(lots, rate):
+    """Рыночная цена по самым дешёвым лотам: так же, как считает сама программа (`trade::verdict`)."""
+    seen, p = set(), []
+    for x in lots:
+        c = x.get('price') or {}
+        v = (c.get('amount') or 0) * rate.get(c.get('currency'), 0)
+        if v > 0 and x.get('acc') not in seen: seen.add(x.get('acc')); p.append(v)
+    p.sort()
+    bait = next((sum(1 for y in p[:i] if y < p[i] * 0.55) for i in range(max(0, min(len(p) - 2, 4))) if p[i + 2] <= p[i] * 1.6), 0)
+    p = p[bait:]
+    return (p[1] if len(p) >= 3 else p[0]) if p else None
+
+
 def convert(d, out):
     about = os.path.join(d, 'about.json')
     r = rates(json.load(open(about))['league'] if os.path.exists(about) else 'Conquerors of Wraeclast')
@@ -244,7 +257,20 @@ def convert(d, out):
                 if p.get('currency') not in rate or not p.get('amount'): continue
                 n += 1
                 o.write(f"####\t{p['amount'] * rate[p['currency']]:.6g}\t{x['cat']}\t{x.get('indexed')}\t{x.get('acc')}\n{text(x['item'], x['cat'])}\n")
-    print('предметов', n)
+        # Настоящие поиски весят больше случайных лотов: вещь с найденной рыночной ценой и сами дешёвые лоты с такими же модами.
+        # Всё из одного поиска кладём в одну проверочную часть, иначе проверка обучения была бы нечестной.
+        q = 0
+        for f in sorted(glob.glob(os.path.join(d, 'floor', '*.jsonl'))):
+            for l in open(f, encoding='utf-8'):
+                x = json.loads(l)
+                v = floor_price(x['lots'], rate)
+                if not v: continue
+                q += 1
+                o.write(f"####\t{v:.6g}\t{x['cat']}\t{x['time']}\tq{q}\t5\n{x['text'].strip()}\n")
+                for y in x['lots']:
+                    p = y['price']
+                    if p.get('currency') in rate and p.get('amount'): o.write(f"####\t{p['amount'] * rate[p['currency']]:.6g}\t{x['cat']}\t{y.get('indexed')}\tq{q}\t1.5\n{text(y['item'], x['cat'])}\n")
+    print('предметов', n, 'поисков', q)
 
 
 if __name__ == '__main__':

@@ -88,7 +88,7 @@ pub fn query(it: &Item, r: &Rows, db: &Db, o: Opts, miss: usize) -> String {
     s
 }
 
-fn b64url(b: &[u8]) -> String {
+pub fn b64url(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut o = String::with_capacity(b.len() * 4 / 3 + 3);
     for c in b.chunks(3) {

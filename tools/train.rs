@@ -267,7 +267,9 @@ pub fn run(src: &str, out: &str) {
         n += 1;
         // одного продавца целиком кладём либо в обучение, либо в проверку
         let fold = (f.get(3).map_or(0, |a| a.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))) % 10) as u8;
-        groups[g].push(Row { f: facts(&it, &db, &k, &[]), y: div.log2(), w: 1.0, fold });
+        // вес: 5 - вещь с найденной рыночной ценой, 1.5 - дешёвые лоты из того же поиска, без пометки - случайный лот
+        let w = f.get(4).and_then(|w| w.parse().ok()).unwrap_or(1.0);
+        groups[g].push(Row { f: facts(&it, &db, &k, &[]), y: div.log2(), w, fold });
     }
     println!("предметов {n}, пропущено {bad}");
     let mut m = Model { day: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32 / 86400, ..Model::default() };
@@ -300,6 +302,9 @@ pub fn run(src: &str, out: &str) {
         });
         let pr: Vec<(f32, f32, f32)> = folds.concat();
         if std::env::var_os("KNN").is_some() { near(name, rows, &fit(&rows.iter().collect::<Vec<_>>(), &c, seen, 5, &|s| pri(5, s)), &|q| fit(&rows.iter().filter(|r| r.fold / 2 != q).collect::<Vec<_>>(), &c, seen, 11 + q as u64, &|s| pri(q as usize, s))); m.groups.push(Group::default()); continue; }
+        // главное - угадать не случайный лот, а цену, которую покажет поиск
+        let real: Vec<f32> = pr.iter().filter(|p| p.2 >= 5.0).map(|p| p.1 - p.0).collect();
+        if real.len() >= 10 { let mut a: Vec<f32> = real.iter().map(|e| e.abs()).collect(); a.sort_by(f32::total_cmp); let mut s = real.clone(); s.sort_by(f32::total_cmp); println!("{name:8} по {} настоящим поискам: ошибка ×{:.2}, сдвиг ×{:.2}, в пределах ×2 {:.0}%", a.len(), a[a.len() / 2].exp2(), s[s.len() / 2].exp2(), a.iter().filter(|e| **e <= 1.0).count() as f32 / a.len() as f32 * 100.0); }
         let share = |t: f32| pr.iter().filter(|p| (p.0 - p.1).abs() <= t).map(|p| p.2).sum::<f32>() / pr.iter().map(|p| p.2).sum::<f32>();
         let med = |mut v: Vec<f32>| { v.sort_by(f32::total_cmp); if v.is_empty() { 9.0 } else { v[v.len() / 2] } };
         let base = med(pr.iter().map(|p| p.0).collect());

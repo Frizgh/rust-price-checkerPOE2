@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Выпуск новой версии.
 
-  release.py feed ПАПКА версия файл.exe [адрес]   пишет ПАПКА/feed.txt: сводку выпуска с подписью
+  release.py feed ПАПКА версия файл.exe [адрес [общая база]]   пишет ПАПКА/feed.txt: сводку выпуска с подписью
   release.py check ПАПКА/feed.txt                 проверяет подпись открытым ключом из src/update.rs
 
 Закрытый ключ лежит вне проекта: ~/.config/pricecheck/release.pem. Без него выпустить обновление нельзя, поэтому его надо беречь:
@@ -80,7 +80,7 @@ def feed(version, exe, base_url, share=''):
 if __name__ == '__main__':
     a = sys.argv[1:]
     if len(a) >= 4 and a[0] == 'feed':
-        t = feed(a[2], a[3], a[4] if len(a) > 4 else f'{HOME}/releases/download/v{a[2]}')
+        t = feed(a[2], a[3], len(a) > 4 and a[4] or f'{HOME}/releases/download/v{a[2]}', a[5] if len(a) > 5 else '')
         open(os.path.join(a[1], 'feed.txt'), 'w', encoding='utf-8', newline='\n').write(t)
         print(t)
     elif len(a) == 2 and a[0] == 'check':

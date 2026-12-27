@@ -31,6 +31,9 @@ const WM_TRAY: u32 = WM_APP + 2;
 const WM_AGAIN: u32 = WM_APP + 3;
 const WM_FRONT: u32 = WM_APP + 4;
 const WM_UPD: u32 = WM_APP + 5;
+const WM_OLD: u32 = WM_APP + 6;
+/// Прежние проверки и лоты к ним, прочитанные в стороне.
+static OLD_CHECKS: std::sync::Mutex<Option<(String, Vec<(u32, String)>)>> = std::sync::Mutex::new(None);
 const HK_MAIN: i32 = 1;
 const HK_MINI: i32 = 2;
 const HK_ESC: i32 = 3;
@@ -46,6 +49,7 @@ const T_POLL: usize = 6;
 const T_LATE: usize = 7;
 const T_SWAP: usize = 8;
 const T_CLEAN: usize = 9;
+const T_AGAIN: usize = 10;
 const CF_TEXT: u32 = 13; // CF_UNICODETEXT
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -58,7 +62,8 @@ struct Shell {
     left: f32, max_h: f32, pos: (i32, i32), size: (i32, i32), moved: Option<(i32, i32)>, drag: Option<(i32, i32)>,
     pending: Option<bool>, saved_clip: Option<String>, capture: bool, tracking: bool, tag_at: (i32, i32), tag_until: u64, misses: u32, taskbar_msg: u32, buttons: bool, keys_on: bool, esc_on: bool, /// Поход в браузер: 0 - нет, 1 - ссылка открыта, 2 - окно спрятано и ждёт возвращения в игру
     parked: u8, seq: u32, icon: HICON, last_front: usize, /// Когда последний раз нажимали клавишу проверки; скачанная новая версия
-    used: u64, update: Option<Fresh>,
+    used: u64, update: Option<Fresh>, /// Сколько раз подряд не получилось узнать о новой версии
+    fails: u32,
 }
 
 thread_local! { static S: RefCell<Option<Shell>> = const { RefCell::new(None) }; }
@@ -195,7 +200,8 @@ fn session() -> *mut core::ffi::c_void {
     }).0
 }
 
-fn http(url: &str, body: Option<&str>) -> (u32, Vec<(&'static str, String)>, String) { let (st, heads, b) = fetch(url, body, 8 << 20); (st, heads, String::from_utf8_lossy(&b).into_owned()) }
+fn http(url: &str, body: Option<&str>) -> (u32, Vec<(&'static str, String)>, String) { // ответ общей базы - пара килобайт, больше оттуда не берём
+    let (st, heads, b) = fetch(url, body, if url.contains("pathofexile.com") || url.contains("poe.ninja") { 8 << 20 } else { 64 << 10 }); (st, heads, String::from_utf8_lossy(&b).into_owned()) }
 /// Один запрос целиком; `most` - больше стольких байт не берём. Код 0 - связи нет или ответ оборвался.
 fn fetch(url: &str, body: Option<&str>, most: usize) -> (u32, Vec<(&'static str, String)>, Vec<u8>) {
     let bad = (0, Vec::new(), Vec::new());
@@ -217,6 +223,8 @@ fn fetch(url: &str, body: Option<&str>, most: usize) -> (u32, Vec<(&'static str,
         let r = WinHttpOpenRequest(c, verb.as_ptr(), w(&path).as_ptr(), null(), null(), null(), safe | WINHTTP_FLAG_ESCAPE_DISABLE);
         let mut out = bad;
         if !r.is_null() {
+            // часть провайдеров рвёт соединение с Cloudflare после первых килобайт: общей базе даём каждый раз новое
+            if host.ends_with(".workers.dev") { WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &WINHTTP_DISABLE_KEEP_ALIVE as *const u32 as *const _, 4); }
             let hd = w("Content-Type: application/json\r\nAccept: application/json\r\n");
             let b = body.unwrap_or("").as_bytes();
             let ok = WinHttpSendRequest(r, hd.as_ptr(), u32::MAX, if b.is_empty() { null() } else { b.as_ptr() as *const _ }, b.len() as u32, b.len() as u32, 0) != 0 && WinHttpReceiveResponse(r, null_mut()) != 0;
@@ -263,7 +271,9 @@ fn again(f: impl Fn() -> bool) -> bool { (0..20).any(|i| { if i > 0 { unsafe { S
 /// Файл целиком, если он ровно такого размера.
 fn read_exact(p: &Path, size: usize) -> Option<Vec<u8>> { if std::fs::metadata(p).ok()?.len() != size as u64 { return None; } std::fs::read(p).ok().filter(|b| b.len() == size) }
 /// С чем вернулся поход на GitHub: удалось ли узнать, какая версия последняя, и что скачано.
-struct Got { hand: bool, ok: bool, version: String, fresh: Option<Fresh>, /// Новая версия есть, но папка с программой закрыта для записи
+struct Got { hand: bool, ok: bool, /// Чем кончилось: для журнала
+    why: String, version: String, /// Адрес общей базы из сводки
+    hub: String, fresh: Option<Fresh>, /// Новая версия есть, но папка с программой закрыта для записи
     stuck: bool }
 static GOT: std::sync::Mutex<Option<Got>> = std::sync::Mutex::new(None);
 static ASKING: AtomicBool = AtomicBool::new(false);
@@ -297,12 +307,15 @@ fn feed() -> (String, String) {
 }
 /// В отдельном потоке: читает сводку и, если версия новее, скачивает её рядом с настройками. Всё сверяется с подписью и отпечатком.
 fn look_for_update(dir: &Path, bad: &str, hand: bool) -> Got {
-    let mut g = Got { hand, ok: false, version: String::new(), fresh: None, stuck: false };
+    let mut g = Got { hand, ok: false, why: String::new(), version: String::new(), hub: String::new(), fresh: None, stuck: false };
     let (url, from) = feed();
-    let (200, _, b) = fetch(&url, None, 64 << 10) else { return g };
-    let Some(f) = String::from_utf8(b).ok().and_then(|t| update::read(&t, &from, &signed)) else { return g };
+    let (code, _, b) = fetch(&url, None, 64 << 10);
+    if code != 200 { g.why = format!("сводка: ответ {code}"); return g; }
+    let Some(f) = String::from_utf8(b).ok().and_then(|t| update::read(&t, &from, &signed)) else { g.why = "сводка: подпись не сошлась".into(); return g };
     g.ok = true;
+    g.why = format!("последняя версия {}", f.version);
     g.version = f.version.clone();
+    g.hub = f.share.clone();
     // версию, которая однажды не запустилась, снова ставим только по просьбе
     if !update::newer(&f.version, VERSION) || (f.version == bad && !hand) { return g; }
     let Some(e) = f.exe else { return g };
@@ -310,13 +323,15 @@ fn look_for_update(dir: &Path, bad: &str, hand: bool) -> Got {
     let probe = std::env::current_exe().unwrap_or_default().with_extension(NEW);
     g.stuck = std::fs::write(&probe, b"").is_err();
     let _ = std::fs::remove_file(&probe);
-    if g.stuck { return g; }
+    if g.stuck { g.why += ", папка закрыта для записи"; return g; }
     let d = dir.join("update");
     let _ = std::fs::create_dir_all(&d);
     let file = d.join(format!("PriceCheck-{}.exe", f.version));
     let good = |b: &[u8]| b.len() == e.size && sha256(b) == Some(e.sha);
     if !read_exact(&file, e.size).map_or(false, |b| good(&b)) {
-        let (200, _, b) = fetch(&e.url, None, e.size) else { g.ok = false; return g };
+        let (code, _, b) = fetch(&e.url, None, e.size);
+        g.why = format!("версия {}: ответ {code}, {} из {} байт", f.version, b.len(), e.size);
+        if code != 200 { g.ok = false; return g; }
         let t = file.with_extension("part");
         if !good(&b) || std::fs::write(&t, &b).is_err() || std::fs::rename(&t, &file).is_err() { g.ok = false; return g; }
     }
@@ -359,20 +374,24 @@ fn load_cfg(d: &PathBuf) -> Config {
         let Some((k, v)) = l.split_once('=') else { continue };
         match k.trim() {
             "league" if !v.is_empty() && v.len() < 100 => c.league = v.into(), "auto" => c.auto = v == "1", "lang" => c.lang = if v == "en" { Lang::En } else { Lang::Ru }, "scale" => c.scale = v.parse().unwrap_or(1.0f32).clamp(0.6, 2.0),
-            "restore" => c.restore = v == "1", "autostart" => c.autostart = v == "1", "focus" => c.focus = v == "1", "side" => c.side = v != "0", "missing" => c.relax = v == "1", "wait" => c.wait_until = v.parse().unwrap_or(0), "update" => c.update = v != "0", "bad" if v.len() < 20 => c.bad = v.into(), "last" if v.len() < 20 => c.last = v.into(), "days" => if let Some((a, b)) = v.split_once(',') { c.day = (a.parse().unwrap_or(0), b.parse().unwrap_or(0)); }, "key" if parse_key(v).is_some() => c.key = v.into(), "mini" if v == "-" || parse_key(v).is_some() => c.mini = v.into(),
+            "restore" => c.restore = v == "1", "autostart" => c.autostart = v == "1", "focus" => c.focus = v == "1", "side" => c.side = v != "0", "missing" => c.relax = v == "1", "wait" => c.wait_until = v.parse().unwrap_or(0), "update" => c.update = v != "0", "bad" if v.len() < 20 => c.bad = v.into(), "last" if v.len() < 20 => c.last = v.into(), "share" => c.share = v.parse().ok().filter(|n| *n < 3).unwrap_or(0), "id" if v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()) => c.id = v.into(), "hub" if hub_ok(v) => c.hub = v.into(), "gone" => c.gone = v.split(',').filter(|g| g.len() == 16 && g.bytes().all(|b| b.is_ascii_hexdigit())).take(9).map(String::from).collect(), "days" => if let Some((a, b)) = v.split_once(',') { c.day = (a.parse().unwrap_or(0), b.parse().unwrap_or(0)); }, "key" if parse_key(v).is_some() => c.key = v.into(), "mini" if v == "-" || parse_key(v).is_some() => c.mini = v.into(),
             "opts" => { let n: Vec<u8> = v.split(',').filter_map(|x| x.parse().ok()).collect(); if n.len() == 3 && n[0] < 4 && n[1] < 7 && n[2] < 4 { c.opts.status = n[0]; c.opts.listed = n[1]; c.opts.currency = n[2]; } }
             _ => {}
         }
     }
+    // согласие без номера - испорченный файл: спросим заново
+    if c.share == 1 && c.id.is_empty() { c.share = 0; }
     c
 }
+/// Годится ли адрес общей базы. Для проверок под Linux разрешён и этот же компьютер.
+fn hub_ok(v: &str) -> bool { v.len() < 200 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b)) && (v.starts_with("https://") || cfg!(feature = "dev") && v.starts_with("http://127.0.0.1:")) }
 
 impl Shell {
     fn save(&self, what: u8) {
         let (a, c) = (&self.app, &self.app.cfg);
         let b = |v: bool| v as u8;
         let esc = |s: &str| s.replace('\\', "\\\\").replace('\r', "").replace('\n', "\\n").replace('\t', " ");
-        if what & 1 != 0 { write(self.dir.join("settings.ini"), &format!("league={}\nkey={}\nmini={}\nauto={}\nlang={}\nscale={}\nrestore={}\nautostart={}\nfocus={}\nside={}\nmissing={}\nwait={}\nupdate={}\nbad={}\nlast={}\ndays={},{}\nopts={},{},{}\n", c.league, c.key, c.mini, b(c.auto), if c.lang == Lang::En { "en" } else { "ru" }, c.scale, b(c.restore), b(c.autostart), b(c.focus), b(c.side), b(c.relax), c.wait_until, b(c.update), c.bad, c.last, c.day.0, c.day.1, c.opts.status, c.opts.listed, c.opts.currency)); }
+        if what & 1 != 0 { write(self.dir.join("settings.ini"), &format!("league={}\nkey={}\nmini={}\nauto={}\nlang={}\nscale={}\nrestore={}\nautostart={}\nfocus={}\nside={}\nmissing={}\nwait={}\nupdate={}\nbad={}\nlast={}\nshare={}\nid={}\nhub={}\ngone={}\ndays={},{}\nopts={},{},{}\n", c.league, c.key, c.mini, b(c.auto), if c.lang == Lang::En { "en" } else { "ru" }, c.scale, b(c.restore), b(c.autostart), b(c.focus), b(c.side), b(c.relax), c.wait_until, b(c.update), c.bad, c.last, c.share, c.id, c.hub, c.gone.join(","), c.day.0, c.day.1, c.opts.status, c.opts.listed, c.opts.currency)); }
         if what & 2 != 0 {
             write(self.dir.join("history.txt"), &a.history.iter().take(100).map(|h| format!("{}\t{}\t{}\t{}\t{}\t{}\n", h.time, h.row.div, h.row.traded as u8, h.row.rarity as u8, h.row.name.replace(['\t', '\n'], " "), esc(&h.text))).collect::<String>());
         }
@@ -562,6 +581,7 @@ impl Shell {
                 Cmd::Autostart(on) => autostart(on),
                 Cmd::Tag => {}
                 Cmd::Update(hand) => self.ask_update(hand),
+                Cmd::Backfill => self.gather(),
             }
         }
         if redraw { self.draw(); }
@@ -649,6 +669,19 @@ impl Shell {
         self.buttons = down;
     }
 
+    /// Согласились делиться: собираем проверки, накопленные раньше. Читаем в стороне, окно не ждёт.
+    fn gather(&mut self) {
+        let dir = self.dir.clone();
+        let run = move || {
+            let checks = tail(&dir.join("checks.old"), 1 << 20) + &tail(&dir.join("checks.txt"), 2 << 20);
+            // своя база пишется записями подряд, с середины её не прочесть: берём файл целиком, он не больше 40 МБ
+            let pages = std::fs::read(dir.join("lots.bin")).map_or(Vec::new(), |b| pricecheck::trade::unpack(&b[..b.len().min(41 << 20)]));
+            let n = pages.len().saturating_sub(400);
+            *OLD_CHECKS.lock().unwrap_or_else(|e| e.into_inner()) = Some((checks, pages.into_iter().skip(n).collect()));
+            unsafe { PostMessageW(MAIN.load(Ordering::Relaxed) as HWND, WM_OLD, 0, 0); }
+        };
+        let _ = std::thread::Builder::new().stack_size(256 << 10).spawn(run);
+    }
     /// Спрашивает GitHub о новой версии. Вторая проверка, пока идёт первая, не нужна.
     fn ask_update(&mut self, hand: bool) {
         if !update::ON || ASKING.swap(true, Ordering::Relaxed) { return; }
@@ -659,7 +692,13 @@ impl Shell {
     fn update_answer(&mut self) {
         let Some(g) = GOT.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         ASKING.store(false, Ordering::Relaxed);
-        if !g.ok { self.app.update_failed(now()); }
+        append(self.dir.join("update.log"), format!("{}\t{VERSION}\t{}\n", now() / 1000, g.why).as_bytes(), 50 << 10);
+        // сеть моргнула - повторяем через 20 секунд и через минуту, дальше уже через полчаса
+        if g.ok { self.fails = 0; if g.hub.is_empty() || hub_ok(&g.hub) { let c = self.app.set_hub(&g.hub); self.run(c); } } else {
+            self.fails += 1;
+            self.app.update_failed(now());
+            if self.fails <= 2 && !g.hand { unsafe { SetTimer(self.main, T_AGAIN, if self.fails == 1 { 20_000 } else { 60_000 }, None); } }
+        }
         let ru = self.app.cfg.lang == Lang::Ru;
         if g.hand {
             let s = match (&g.fresh, g.ok, ru) {
@@ -855,6 +894,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 T_TAG if s.show == Show::Tag => { let mut p = POINT { x: 0, y: 0 }; GetCursorPos(&mut p); let d = (p.x - s.tag_at.0).abs().max((p.y - s.tag_at.1).abs()); if d > (36.0 * s.scale) as i32 || GetTickCount64() > s.tag_until { s.hide(); } }
                 T_POLL => { let f = GetForegroundWindow(); if f as usize != s.last_front { s.last_front = f as usize; s.foreground(f); } }
                 T_SWAP => s.try_swap(),
+                T_AGAIN => { KillTimer(h, T_AGAIN); s.ask_update(false); }
                 T_CLEAN => { KillTimer(h, T_CLEAN); clean(s.update.is_none()); }
                 T_LATE => { KillTimer(h, T_LATE); PostMessageW(h, WM_NET, 0, 0); }
                 T_FIRST => { KillTimer(h, T_FIRST); let c = s.app.refresh(now()); s.run(c); say_ready(); }
@@ -869,6 +909,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             }).unwrap_or_else(|| { SetTimer(h, T_LATE, 50, None); });
             0
         }
+        WM_OLD => { with(|s| { if let Some((c, p)) = OLD_CHECKS.lock().unwrap_or_else(|e| e.into_inner()).take() { let c = s.app.backfill(&c, p); s.run(c); } }); 0 }
         WM_UPD => { with(|s| s.update_answer()).unwrap_or_else(|| { PostMessageW(h, WM_UPD, 0, 0); }); 0 }
         WM_FRONT => { with(|s| s.foreground(GetForegroundWindow())); 0 }
         WM_TRAY => {
@@ -980,8 +1021,11 @@ pub fn run() {
         let dir = data_dir();
         let fresh = !dir.join("settings.ini").exists();
         let mut s = Shell { app: App::new(load_cfg(&dir)), main, pop, game: null_mut(), dir, show: Show::None, scale: 1.0, eff: 1.0, left: 0.0, max_h: 900.0, pos: (0, 0), size: (0, 0), moved: None, drag: None, pending: None, saved_clip: None, capture: false, tracking: false, tag_at: (0, 0), tag_until: 0, misses: 0,
-            taskbar_msg: RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), buttons: false, keys_on: false, esc_on: false, parked: 0, seq: 0, icon, last_front: 0, used: 0, update: None };
+            taskbar_msg: RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), buttons: false, keys_on: false, esc_on: false, parked: 0, seq: 0, icon, last_front: 0, used: 0, update: None, fails: 0 };
         s.app.fonts.ext = Some(system_glyph);
+        let mut seed = [0u8; 8];
+        BCryptGenRandom(null_mut(), seed.as_mut_ptr(), 8, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        s.app.seed = u64::from_le_bytes(seed);
         s.load();
         s.recall();
         s.tray_add();

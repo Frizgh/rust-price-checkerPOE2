@@ -123,6 +123,11 @@ words! {
     no_copy: "Игра не отдаёт предмет. Запустите PriceCheck от имени администратора", "The game does not copy items. Run PriceCheck as administrator";
     s_clip: "Возвращать буфер обмена", "Restore clipboard";
     s_league: "Лига", "League";
+    s_share: "Делиться проверками с общей базой", "Share checks with the common base";
+    ask_share: "Общая база: вы делитесь проверками и видите цены, которые нашли другие. Уходят вещь, моды и лоты. Ник и аккаунт не уходят", "Common base: share your checks and see prices others have found. The item, mods and listings are sent, never your name or account";
+    ask_yes: "Делиться", "Share";
+    ask_no: "Нет", "No";
+    by_common: "Цена из общей базы: такие же моды", "Price from the common base: same mods";
     s_update: "Обновлять программу самой", "Update automatically";
     version: "Версия", "Version";
     check_now: "Проверить новую", "Check for updates";
