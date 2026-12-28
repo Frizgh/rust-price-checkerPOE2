@@ -240,7 +240,9 @@ fn main() {
         Some("base") => {
             let r = |i: usize| std::fs::read(&a[i]).unwrap();
             let (m, f, t, q) = (r(3), r(4), a.get(5).map(|p| std::fs::read(p).unwrap()).unwrap_or_default(), a.get(6).map(|p| table(&std::fs::read_to_string(p).unwrap())).unwrap_or_default());
-            let b = pricecheck::base::write(a[2].parse().unwrap(), &[("model", &m), ("freq", &f), ("taste", &t), ("asks", &q)]);
+            // карты - отдельно: прежние версии программы ждут в оценке ровно девять групп
+            let (m, w) = { let m = pricecheck::estimate::Model::read(&m, &db).expect("оценка не читается"); let n = pricecheck::estimate::WAY; (m.write(&db, 0..n), m.write(&db, n..n + 1)) };
+            let b = pricecheck::base::write(a[2].parse().unwrap(), &[("model", &m), ("maps", &w), ("freq", &f), ("taste", &t), ("asks", &q)]);
             // программа должна прочитать таблицу целиком: испорченную она молча пропустит
             let n = a.get(6).map_or(0, |p| notes(&std::fs::read_to_string(p).unwrap()).len());
             assert_eq!(pricecheck::base::read(&b, &db).expect("база не читается").2.len(), n, "таблица поисков не читается");

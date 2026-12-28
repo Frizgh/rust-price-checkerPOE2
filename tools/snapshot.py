@@ -11,7 +11,7 @@
 примерно после 15 просмотров лотов за 10 минут. Имена продавцов не сохраняются, только короткий хеш,
 чтобы не считать одного продавца много раз.
 """
-import base64, calendar, collections, fcntl, glob, gzip, hashlib, itertools, json, os, random, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zlib
+import base64, calendar, collections, fcntl, glob, gzip, hashlib, itertools, json, math, os, random, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zlib
 
 API = 'https://www.pathofexile.com/api/trade2'
 NINJA = 'https://poe.ninja/poe2/api/economy/exchange/current/overview?type=Currency&league='
@@ -30,6 +30,7 @@ KEEP = ('name', 'typeLine', 'baseType', 'rarity', 'ilvl', 'identified', 'corrupt
 MODS = ('explicitMods', 'implicitMods', 'fracturedMods', 'desecratedMods', 'craftedMods', 'runeMods', 'enchantMods')
 GAP = 52.0
 CAP = 10000    # больше лотов трейд не считает и показывает дешёвые не из всех: такая цена завышена
+CHEAP = 0.02   # в дивайнах; дешевле - копейки, уточнять их незачем
 last = [0.0, 0.0]
 
 
@@ -212,6 +213,11 @@ class Seen:
                 try: self.seen[f[1], tuple((k.split('=')[0], None if k.endswith('=') else float(k.split('=')[1])) for k in f[2].split(',') if k)] = (int(f[0]), float(f[3]) if f[3] else None, int(f[4]))
                 except (ValueError, IndexError): pass    # строка, оборванная на полуслове
 
+    def due(self, base, ks, now, keep):
+        """Пора ли спрашивать: ещё не спрашивали, ответ устарел или был неточным - лотов больше, чем трейд показывает."""
+        old = self.seen.get((base, ks))
+        return not old or old[2] >= CAP or now - old[0] > keep * HOUR
+
     def note(self, base, ks, price, total):
         """Записывает ответ. Цена None - продавцов меньше трёх."""
         self.seen[base, ks] = (int(time.time()), price, total)
@@ -246,12 +252,20 @@ class Maps(Seen):
                 if low: ks.append((k, float(low[-1])))
             if t: self.want[f"{t[1]}/{n if n > 6 else 0}/{int('Corrupted' in x['text'])}", tuple(ks)] += 1
 
+    def debt(self):
+        """Сколько ходов из пяти сверх своего нужно картам: пока есть неточные ответы, особенно о дорогих картах."""
+        old = [dict(ks).get('eff', 0) for _, b, ks in self.plan(time.time()) if (b, ks) in self.seen and self.seen[b, ks][2] >= CAP]
+        return 2 if any(e >= 26 for e in old) else 1 if old else 0
+
     def plan(self, now):
         out, kinds = [], {f'{t}/{m}/{c}': w for t, m, c, w in self.KINDS}
         price = lambda b, ks: (self.seen.get((b, ks)) or (0, None, 0))[1] or 0.0
         def ask(b, ks, w, keep=60):
-            old = self.seen.get((b, ks))
-            if not old or now - old[0] > keep * HOUR: out.append((w, b, ks))
+            if not self.due(b, ks, now, keep): return
+            # Неточные ответы о дорогих картах - вперёд: 28.12.2026 оказалось, что цена прыгает между Effectiveness 41 и 45 в десять раз, а оценка этого не видела
+            e = dict(ks).get('eff', 0)
+            if (b, ks) in self.seen and self.seen[b, ks][2] >= CAP and e >= 26: w += 20 + e / 10
+            out.append((w, b, ks))
         for (b, ks), n in self.want.items():
             if b in kinds: ask(b, ks, 9 + min(n, 5) / 5, 36)
         for b, w in kinds.items():
@@ -314,8 +328,7 @@ class Tablets(Seen):
             ms, k = self.mods.get(base) or {}, 1.0 if n and n == max(self.asked.values()) else 0.95 if n else 0.5
             fits = lambda ks: len({i for i, _ in ks}) == len(ks) and all(sum(1 for q in ks if ms[q][0] == g) <= 2 for g in 'PS')
             def ask(ks, w, keep):
-                old = self.seen.get((base, ks))
-                if not old or now - old[0] > keep * HOUR: out.append((w * k, base, ks))
+                if self.due(base, ks, now, keep): out.append((w * k, base, ks))
             one = {a: self.price(base, key(a)) for a in ms}
             pairs = [(key(a, b), self.price(base, key(a, b))) for a, b in itertools.combinations(ms, 2) if fits((a, b))]
             # пара дороже своих половин в полтора раза: оба мода что-то значат
@@ -357,8 +370,40 @@ def append(path, x):
         raise
 
 
+def cheaper(body, v, rate):
+    """Тот же вопрос, но «не дороже найденной цены». Лотов под ним немного, и трейд показывает самые дешёвые из всех."""
+    j = json.loads(body)
+    j['query'].setdefault('filters', {}).setdefault('trade_filters', {}).setdefault('filters', {})['price'] = {'max': math.ceil(v / rate['exalted'])}
+    return j
+
+
+def look(lg, cat, body, rate, seen=lambda it: None):
+    """Один вопрос трейду: (сколько лотов, лоты). False - вопрос не понравился, None - трейд не отвечает."""
+    q, lots, total = json.loads(body), [], 0
+    for n in range(3):
+        r = call(f'{API}/search/poe2/{lg}', q)
+        f = (call(f"{API}/fetch/{','.join(r['result'][:10])}?query={r['id']}&realm=poe2") if r['result'] else {'result': []}) if r else None
+        # уточнение трейду не понравилось - остаёмся с тем, что нашли; не ответил вовсе - спросим потом всё сразу
+        if not f: return None if r is not False else (total, lots) if lots else False
+        new = []
+        for x in f['result']:
+            if x and (x.get('listing') or {}).get('price'):
+                y = slim(x, cat); it = y.pop('item'); y['text'] = text(it, cat); new.append(y); seen(it)
+        if n and not new: return total, lots
+        lots, total = new, r.get('total') or 0
+        v = floor_price(lots, rate)
+        # уточнённый ответ верен, а сколько лотов всего, трейд не говорит: «не меньше стольких»
+        if total < CAP: return (CAP - 1 if n else total), lots
+        if not v or v <= CHEAP: break
+        next_ = cheaper(body, v, rate)
+        if next_ == q: break
+        q = next_
+    return total, lots
+
+
 def explore(d):
-    """Без остановки, по кругу: табличка, карта, табличка, карта, вещь другого вида. Закончились вопросы одного вида - их место занимают остальные."""
+    """Без остановки, по кругу: вещь, табличка, вещь, карта, вещь. Вещей столько потому, что по ним поисков меньше всего, а видов - два десятка.
+    Закончились вопросы одного вида - их место занимают остальные."""
     os.makedirs(os.path.join(d, 'floor'), exist_ok=True)
     # папку floor меняет только сборщик, поэтому и старое удаляет он же
     lock = alone(d)
@@ -378,12 +423,14 @@ def explore(d):
                 if x.get('league', league) == league: done[x['body']] = max(x['time'], done.get(x['body'], 0))
         turn += 1
         q = who = None
-        if turn % 5 == 0 and os.path.exists(src):
+        # пока у карт есть неточные ответы, часть ходов вещи уступают им
+        late = turn % 5 < maps.debt()
+        if turn % 5 in (0, 1, 3) and not late and os.path.exists(src):
             # `after` - ответ старше этого времени пора обновить; без него вопрос задаём один раз
             x = next((x for x in lines(src) if done.get(x['body'], 0) < x.get('after', 1)), None)
             if x: q = {'cat': x['cat'], 'text': x['text'], 'body': x['body']}; done[x['body']] = time.time()
         if not q:
-            for who in (maps, tab) if turn % 5 in (2, 4) else (tab, maps):
+            for who in (tab, maps) if turn % 5 == 2 else (maps, tab):
                 plan = who.plan(time.time())
                 if plan: break
             else: time.sleep(600); continue
@@ -393,26 +440,23 @@ def explore(d):
             except (OSError, subprocess.SubprocessError) as e: print('вопрос не составился', e, flush=True); time.sleep(300); continue
             if not b: who.note(base, ks, None, 0); continue
             q = {'cat': who.cat, 'text': t, 'body': b}
-        r = call(f'{API}/search/poe2/{lg}', json.loads(q['body']))
-        f = (call(f"{API}/fetch/{','.join(r['result'][:10])}?query={r['id']}&realm=poe2") if r['result'] else {'result': []}) if r else None
-        if not f:
+        def fresh(it):
+            if q['cat'] == 'map.tablet' and learn(tab.mods, it): keep_mods(d, tab.mods)
+        r = look(lg, q['cat'], q['body'], rate, fresh)
+        if not r:
             # Вопрос трейду не понравился - второй раз не задаём. А если он просто не отвечает, ждём: вопрос ещё пригодится.
             if r is False:
                 if who: who.note(base, ks, None, 0)
             else: print(time.strftime('%H:%M:%S'), 'трейд не ответил, пауза', flush=True); time.sleep(600)
             continue
-        now, lots = int(time.time()), []
-        for x in f['result']:
-            if x and (x.get('listing') or {}).get('price'):
-                y = slim(x, q['cat']); it = y.pop('item'); y['text'] = text(it, q['cat']); lots.append(y)
-                if q['cat'] == 'map.tablet' and learn(tab.mods, it): keep_mods(d, tab.mods)
+        now, (total, lots) = int(time.time()), r
         price = floor_price(lots, rate)
         try:
-            append(os.path.join(d, 'floor', q['cat'] + '.jsonl.gz'), {'time': now, 'league': league, **q, 'total': r.get('total'), 'rate': {k: round(v, 7) for k, v in rate.items()}, 'lots': lots})
-            # один-два лота - ещё не цена, перебирать от них тройки незачем; больше десяти тысяч - цена завышена
-            if who: who.note(base, ks, price if len({y['acc'] for y in lots}) >= 3 and (r.get('total') or 0) < CAP else None, r.get('total') or 0)
+            append(os.path.join(d, 'floor', q['cat'] + '.jsonl.gz'), {'time': now, 'league': league, **q, 'total': total, 'rate': {k: round(v, 7) for k, v in rate.items()}, 'lots': lots})
+            # один-два лота - ещё не цена, перебирать от них тройки незачем; больше десяти тысяч бывает теперь только у копеечных
+            if who: who.note(base, ks, price if len({y['acc'] for y in lots}) >= 3 else None, min(total, CAP - 1))
         except OSError as e: print('не записалось', e, flush=True); time.sleep(600); continue
-        print(time.strftime('%H:%M:%S'), q['cat'], 'нашлось', r.get('total'), 'цена', price and round(price, 2), f'| в плане {len(plan)} | {who.name(base, ks)}' if who else '', flush=True)
+        print(time.strftime('%H:%M:%S'), q['cat'], 'нашлось', total, 'цена', price and round(price, 2), f'| в плане {len(plan)} | {who.name(base, ks)}' if who else '', flush=True)
 
 
 def again(d, done, asked):
@@ -646,13 +690,13 @@ def convert(d, out):
                 r = x.get('rate') or rate
                 v = floor_price(x['lots'], r) or x.get('price')
                 if not v or not x.get('good', True): continue
+                # лоты не самые дешёвые, цена завышена; если и такая - копейки, то вещь точно дешёвая, и знать это полезно
+                if (x.get('total') or 0) >= CAP and v > CHEAP: continue
                 q += 1
                 # игрок отметил мало модов, и лотов нашлись сотни: сама вещь может стоить и дороже, такой цене верим меньше
                 w = 2 if 'who' in x and (x.get('total') or 0) > 100 else 5
                 # один-два лота - случайная цена, а не рынок
                 if len({y.get('acc') for y in x['lots']}) < 3: w = min(w, 1.5)
-                # цена завышена; если и такая - копейки, то вещь точно дешёвая, и знать это полезно
-                if (x.get('total') or 0) >= CAP and v > 0.02: w = min(w, 1.5)
                 # вопрос из чужой проверки: лоты нашли сами, а вещи, которую к нему приложили, не верим
                 if x['text']: o.write(f"####\t{v:.6g}\t{x['cat']}\t{x['time']}\tq{q}\t{w}\n{x['text'].strip()}\n")
                 for y in x['lots']:

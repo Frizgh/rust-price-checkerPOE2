@@ -1,7 +1,7 @@
 //! Логика программы без привязки к Windows: предмет, клики, ответы сети, очередь запросов.
 use crate::canvas::{Canvas, Fonts};
 use crate::data::Db;
-use crate::estimate::{asked, facts, group_of, Learned, Look, Model, Rec};
+use crate::estimate::{asked, facts, group_of, Learned, Look, Model, Rec, number, PART, WAY};
 use crate::item::{Fail, Item, Rarity};
 use crate::lang::{t, Lang, W};
 use crate::memory::{self, hash, Memory, Note, Sign, Taste};
@@ -59,7 +59,7 @@ struct Cached { ask: Ask, /// Свой номер у каждого ответа
 pub struct Checked { pub text: String, pub row: HistRow, pub time: u64 }
 
 pub struct App {
-    pub db: Db, known: Known, model: Model, pub ninja: Ninja, fresh: Option<Ninja>, ninja_left: usize, ninja_try: u64, ninja_gen: u32,
+    pub db: Db, known: Known, pub(crate) model: Model, pub ninja: Ninja, fresh: Option<Ninja>, ninja_left: usize, ninja_try: u64, ninja_gen: u32,
     pub cfg: Config, /// Сторона боковой панели: -1 слева, 1 справа
     pub side: i8, pub learned: Learned, pub leagues: Vec<String>, pub history: Vec<Checked>,
     pub view: Option<View>, pub hits: Vec<(Rect, Act)>, pub fonts: Fonts, pub icons: Icons, text: String,
@@ -194,8 +194,9 @@ impl App {
             // свой поиск при почти равной цене важнее; в таблице одному-двум лотам не верим
             for n in m.met(&have, now).filter(|n| (own || n.price.conf > 0) && n.ask.nums.iter().any(|q| real.contains(&q.id))) { all.push((n.price.div * if own { 1.15 } else { 1.0 }, n)); }
         }
-        // У карт своей оценки нет, но что делает их цену, известно: без этих чисел прежний поиск говорит о другой, дешёвой карте.
-        let map = it.category(&self.db) == "map.waystone";
+        // Что делает цену карты, известно и без оценки: без этих чисел прежний поиск говорит о другой, дешёвой карте.
+        let way = it.category(&self.db) == "map.waystone";
+        let map = way && guess.is_none();
         let number = |a: &rows::Row| match a.label.as_str() { "Monster Effectiveness" => a.val >= Some(26.0), "Monster Rarity" => a.val >= Some(36.0), _ => false };
         // восемь модов решают, когда больше гордиться нечем: у сильных чисел их и так почти всегда восемь
         let plain = !r.list.iter().any(number);
@@ -211,6 +212,8 @@ impl App {
             // иначе она занижена, и лучше предложить полный набор. Мод, который игрок на таких вещах снимает сам, не в счёт.
             let dear = |a: &rows::Row| matches!(a.q, Q::Stat(_) | Q::Num(..) | Q::Sum(..)) && !a.covered && !a.hidden && (a.on && a.mult > 1.3 || a.mult > 2.5 && memory::key(a, &self.db).map_or(true, |k| self.taste.score(&kind, &k) > -memory::SURE));
             if r.list.iter().zip(&q.list).any(|(a, b)| !b.on && main(a)) { continue; }
+            // Набор чисел послабее, чем на карте, даёт цену «не меньше». Оценка видит карту целиком: если выходит заметно дороже, верим ей.
+            if way && guess.map_or(false, |g| n.price.div < g * 0.8) { continue; }
             let lost = r.list.iter().zip(&q.list).any(|(a, b)| !b.on && !(a.alt && a.stat == b.stat && q.list.iter().any(|x| x.on && x.stat == a.stat)) && dear(a));
             if lost && guess.map_or(true, |g| n.price.div < g * 0.8) { continue; }
             let Some(s) = Sign::read(&self.cfg.league, &trade::query(it, &q, &self.db, o, 0)) else { continue };
@@ -579,7 +582,9 @@ impl App {
     pub fn embedded_id(&self) -> u32 { Model::embedded(&self.db).day * 24 }
     /// Новая база цен вместо вшитой. false - файл не годится, всё остаётся как было. После неё поправки надо пересчитать (`relearn`).
     pub fn load_base(&mut self, b: &[u8]) -> bool {
-        let (Some(id), Some((m, t, asks))) = (crate::base::id(b), crate::base::read(b, &self.db)) else { return false };
+        let (Some(id), Some((mut m, t, asks))) = (crate::base::id(b), crate::base::read(b, &self.db)) else { return false };
+        // в базе, собранной до 1.1.12, карт нет: их оценку оставляем прежнюю
+        if m.groups[WAY].count == 0 { if let Some(g) = self.model.groups.get(WAY) { m.groups[WAY] = g.clone(); } }
         self.model = m; self.others = t; self.table = asks; self.base = id;
         true
     }
@@ -767,7 +772,7 @@ impl App {
     /// Прикидка «сколько найдётся» для выбранных сейчас модов.
     fn hint(&mut self) {
         let Some(v) = self.view.as_mut() else { return };
-        let known = v.item.rarity == Rarity::Rare && !v.item.unidentified && group_of(v.item.category(&self.db)).is_some();
+        let known = v.item.rarity == Rarity::Rare && !v.item.unidentified && v.item.way.tier == 0 && group_of(v.item.category(&self.db)).is_some();
         v.expect = if known { Some(rows::expect(&v.rows, &v.item, &self.db, self.model.look(&v.item, &self.db))) } else { None };
         // такое уже искали: прежний ответ показываем вместо догадки
         let now = self.clock / 1000;
@@ -999,6 +1004,13 @@ fn commit(v: &mut View) {
 /// Выбирает для поиска то, что по оценке сильнее всего держит цену, и проставляет множители у строк.
 pub fn apply_guess(r: &mut Rows, it: &Item, g: &crate::estimate::Guess, db: &Db, k: &Known, model: &Model, look: Look) {
     let mult = |id: u16| g.parts.iter().find(|p| p.0 == id).map_or(1.0, |p| p.1);
+    // Карту ищем по тем числам, которые делают её цену: остальные только сузят поиск. Дешёвой карте цену не делает ничего - галочки прежние.
+    if it.way.tier > 0 {
+        for x in r.list.iter_mut() { if let Some(i) = number(x) { x.mult = mult(PART + i as u16); } }
+        let main = |x: &rows::Row| x.mult >= 1.25;
+        if r.list.iter().any(main) { for x in r.list.iter_mut().filter(|x| number(x).is_some()) { x.on = main(x); } }
+        return;
+    }
     // моды, уже учтённые в свойствах и суммах
     let strong: Vec<u16> = r.list.iter().filter(|x| x.covered).map(|x| x.stat).collect();
     for x in r.list.iter_mut() {
@@ -1901,6 +1913,46 @@ mod tests {
         // «забыть мои проверки» стирает и это
         b.act(Act::Set(9), T0);
         assert!(b.taste.map.is_empty() && b.memory.is_empty());
+    }
+
+    /// Оценка карт на двух деревьях: Effectiveness от 45 стоит в 16 раз дороже, Monster Rarity от 36 - ещё вдвое.
+    fn maps() -> crate::estimate::Group { crate::estimate::Group { count: 100, top: 5.0, err: [0.5; 6], nodes: vec![(13, 44.5, 2), (0xFFFF, -3.0, 0), (0xFFFF, 1.0, 0), (19, 35.5, 2), (0xFFFF, 0.0, 0), (0xFFFF, 1.0, 0)], roots: vec![0, 3], ..Default::default() } }
+
+    #[test]
+    fn waystones_have_their_own_estimate() {
+        let map = include_str!("../tests/items/Map8Mod.txt").replace("Monster Effectiveness: +26%", "Monster Effectiveness: +45%").replace("Monster Rarity: +19%", "Monster Rarity: +41%");
+        let mut a = app();
+        a.on_item(&map, T0);
+        assert!(a.view.as_ref().unwrap().guess.is_none(), "в прежнем файле оценки карт нет");
+        a.model.groups[WAY] = maps();
+        a.hide(); a.on_item(&map, T0);
+        let v = a.view.as_ref().unwrap();
+        let g = v.guess.as_ref().unwrap();
+        assert!((g.div - 4.0).abs() < 0.01 && g.lo < g.div && g.hi > g.div && !g.rare && g.conf == 2, "{g:?}");
+        // галочки - на числах, которые делают цену, а в боковой панели эти числа названы по-человечески
+        let on = |l: &str| v.rows.list.iter().find(|r| r.label == l && matches!(r.q, Q::Num("map_filters", _))).unwrap().on;
+        assert!(v.rows.list.iter().any(|r| r.label == "Item Rarity" && r.text == "Rare" && r.on && r.mult == 1.0), "редкость самой карты - не её число Item Rarity");
+        assert!(on("Monster Effectiveness") && on("Monster Rarity") && on("Waystone Tier") && !on("Item Rarity") && !on("Pack Size") && !on("Waystone Drop Chance"), "{:?}", v.rows.list.iter().map(|r| (r.label.as_str(), r.on, r.mult)).collect::<Vec<_>>());
+        assert!(g.parts.iter().any(|p| p.0 == PART && (p.1 - 16.0).abs() < 0.1) && g.parts.iter().any(|p| p.0 == PART + 1 && (p.1 - 2.0).abs() < 0.1), "{:?}", g.parts);
+        assert!(v.expect.is_none(), "сколько лотов найдётся, программа по картам не знает");
+        // чем лучше число, тем не дешевле; магическую и неопознанную карту не оцениваем
+        let price = |t: &str| { let it = Item::parse(t, &a.db).unwrap(); a.model.guess(&it, &a.db, &a.known).map(|g| g.div) };
+        assert!(price(&map.replace("+45%", "+44%")).unwrap() < 0.3);
+        assert!(price(&map.replace("Rarity: Rare", "Rarity: Magic")).is_none());
+
+        // Известна цена слабого набора: для всей карты она лишь нижняя граница, и оценка вчетверо выше важнее. А цена не ниже оценки годится.
+        for (div, taken) in [(0.5, false), (3.9, true)] {
+            let mut b = app();
+            b.model.groups[WAY] = maps();
+            b.on_item(&map.replace("+45%", "+39%"), T0);
+            let i = b.view.as_ref().unwrap().rows.list.iter().position(|r| r.label == "Monster Effectiveness").unwrap();
+            if !b.view.as_ref().unwrap().rows.list[i].on { b.act(Act::Row(i), T0); }
+            searched(&mut b, T0, div, 300);
+            b.hide();
+            b.on_item(&map.replace("Tranquil", "Other"), T0 + 60_000);
+            let v = b.view.as_ref().unwrap();
+            assert_eq!(v.known.map_or(false, |k| (k.0.div - div).abs() < 0.2 * div), taken, "{div}: {:?}", v.known);
+        }
     }
 
     #[test]

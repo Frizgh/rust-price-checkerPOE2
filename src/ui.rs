@@ -1,7 +1,7 @@
 //! Окно оценки: раскладка, рисование и места для клика. Ничего не знает о Windows, поэтому проверяется картинками.
 use crate::canvas::{Canvas, Font, Fonts, Image, Rgba};
 use crate::data::{Gen, Ty};
-use crate::estimate::Guess;
+use crate::estimate::{number, Guess, NUMBERS, PART};
 use crate::item::{Item, Rarity};
 use crate::lang::{t, Lang, W};
 use crate::rows::{fmt, Kind, Rows, Q};
@@ -346,8 +346,8 @@ impl View {
                 let x = W_MAIN / 2.0 - (wa + wb) / 2.0;
                 if r.on { p.rect(x - 5.0, y + 1.5, wa + wb + 10.0, 17.5, SEL); } else if hot { p.rect(x - 5.0, y + 1.5, wa + wb + 10.0, 17.5, 0xFF24241F); }
                 p.text(Font::Item, 15.0, x, y + 15.0, LBL, &a);
-                let c = if r.label == "Item Rarity" { rarity_color(self.item.rarity) } else if blue(&r.label) { MOD } else { WHITE };
-                if r.label == "Item Rarity" { p.text(Font::Item, 15.0, x + wa, y + 15.0, c, &r.text); } else { p.text(Font::Bold, 14.0, x + wa, y + 14.6, c, &r.text); }
+                let c = if r.sec == 0 && r.label == "Item Rarity" { rarity_color(self.item.rarity) } else if blue(&r.label) { MOD } else { WHITE };
+                if r.sec == 0 && r.label == "Item Rarity" { p.text(Font::Item, 15.0, x + wa, y + 15.0, c, &r.text); } else { p.text(Font::Bold, 14.0, x + wa, y + 14.6, c, &r.text); }
                 p.hit((x - 8.0, y, wa + wb + 16.0, 20.0), Act::Row(i));
                 self.score(p, r.mult, y);
                 self.input_place(p, i, y);
@@ -575,7 +575,7 @@ impl View {
     /// Моды и их влияние на цену, самые сильные первыми.
     fn parts(&self) -> Vec<(String, f32)> {
         let Some(g) = &self.guess else { return Vec::new() };
-        let mut v: Vec<(String, f32)> = g.parts.iter().map(|(id, m)| (self.item.mods.iter().filter(|x| x.group == *id).map(|x| x.text.as_str()).collect::<Vec<_>>().join(" / "), *m)).collect();
+        let mut v: Vec<(String, f32)> = g.parts.iter().map(|(id, m)| (if let Some(n) = id.checked_sub(PART).and_then(|i| NUMBERS.get(i as usize)) { self.rows.list.iter().find(|r| number(r) == Some((*id - PART) as usize)).map_or(n.0.to_string(), |r| format!("{} {}", n.0, r.text)) } else { self.item.mods.iter().filter(|x| x.group == *id).map(|x| x.text.as_str()).collect::<Vec<_>>().join(" / ") }, *m)).collect();
         v.sort_by(|a, b| b.1.total_cmp(&a.1));
         let low = v.iter().position(|x| x.1 < 1.0).unwrap_or(v.len());
         v[low..].reverse();

@@ -1,7 +1,7 @@
 //! База цен отдельным файлом: оценка, частоты модов и общий выбор модов. Приходит с GitHub чаще, чем выходят новые версии,
 //! и заменяет вшитую в программу. Не прочиталась или выглядит странно - остаётся вшитая.
 use crate::data::Db;
-use crate::estimate::{Model, GROUPS};
+use crate::estimate::{Group, Model, GROUPS, WAY};
 use crate::freq::Freq;
 use crate::memory::{Memory, Note, Num, Sign, Taste};
 use crate::trade::Verdict;
@@ -74,9 +74,10 @@ pub fn read(b: &[u8], db: &Db) -> Option<(Model, Taste, Memory)> {
     let get = |n: &str| p.iter().find(|x| x.0 == n).map(|x| x.1);
     let mut m = Model::read(get("model").filter(|m| m.len() >= 8)?, db)?;
     let good = |v: f32| v.is_finite() && v.abs() < 50.0;
-    let whole = m.groups.len() == GROUPS.len() && m.groups.iter().filter(|g| g.count > 0 && !g.roots.is_empty()).count() >= 5
-        && m.groups.iter().all(|g| good(g.bias) && good(g.lin0) && good(g.top) && g.err.iter().chain(&g.lin).chain(&g.dense).all(|v| good(*v)) && g.nodes.iter().all(|n| if n.0 == 0xFFFF { good(n.1) } else { n.1.is_finite() }) && g.refs.iter().all(|r| r.1.iter().all(|v| *v == 0.0 || (0.01..1e6).contains(v))) && g.class_bias.iter().all(|c| good(c.1)));
-    if !whole { return None; }
+    let fine = |g: &Group| good(g.bias) && good(g.lin0) && good(g.top) && g.err.iter().chain(&g.lin).chain(&g.dense).all(|v| good(*v)) && g.nodes.iter().all(|n| if n.0 == 0xFFFF { good(n.1) } else { n.1.is_finite() }) && g.refs.iter().all(|r| r.1.iter().all(|v| *v == 0.0 || (0.01..1e6).contains(v))) && g.class_bias.iter().all(|c| good(c.1));
+    if m.groups.len() != GROUPS.len() || m.groups.iter().filter(|g| g.count > 0 && !g.roots.is_empty()).count() < 5 || !m.groups.iter().all(fine) { return None; }
+    // Карты - отдельной частью: до версии 1.1.12 оценку с лишней группой программа не приняла бы. Испорченная часть остальным не мешает.
+    if let Some(g) = get("maps").filter(|b| b.len() >= 8).and_then(|b| Model::read(b, db)).and_then(|w| w.groups.into_iter().next()).filter(fine) { m.groups[WAY] = g; }
     m.freq = Freq::read(get("freq")?).filter(|f| GROUPS.iter().flat_map(|g| g.1).filter(|c| f.cats.contains_key(**c)).count() >= 15)?;
     let taste = get("taste").and_then(|t| std::str::from_utf8(t).ok()).map_or_else(Taste::default, Taste::load);
     // таблица поисков - отдельная польза: испорченная она не повод отказываться от всей базы, но и сама тогда не нужна
@@ -115,14 +116,41 @@ mod tests {
     }
 
     #[test]
+    fn waystones_travel_apart_from_the_rest() {
+        let db = Db::embedded();
+        let mut m = Model::read(include_bytes!("../tests/model/model.bin"), &db).unwrap();
+        assert!(m.groups.len() == GROUPS.len() && m.groups[WAY].count == 0);
+        m.groups[WAY] = Group { count: 7, roots: vec![0], nodes: vec![(0xFFFF, 1.5, 0)], ..Group::default() };
+        let (main, maps) = (m.write(&db, 0..WAY), m.write(&db, WAY..WAY + 1));
+        // программы до 1.1.12 принимают ровно девять групп: число групп лежит сразу после дня
+        let raw = miniz_oxide::inflate::decompress_to_vec(&main[4..]).unwrap();
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 9);
+        let of = |p: &[(&str, &[u8])]| read(&write(1, p), &db).map(|b| (b.0.groups[WAY].count, b.0.groups[0].count));
+        let first = m.groups[0].count;
+        assert_eq!(of(&[("model", &main), ("maps", &maps), ("freq", F)]), Some((7, first)));
+        // без карт или с испорченными картами база годится: остальные вещи не виноваты
+        assert_eq!(of(&[("model", &main), ("freq", F)]), Some((0, first)));
+        assert_eq!(of(&[("model", &main), ("maps", &maps[..maps.len() / 2]), ("freq", F)]), Some((0, first)));
+        assert_eq!(of(&[("model", &main), ("maps", b"0123456789"), ("freq", F)]), Some((0, first)));
+        // мода, которого в этой версии игры уже нет, упаковка не боится
+        let mut odd = m.clone();
+        odd.groups[0].stats.push(0x7FFF); odd.groups[0].lin.push(1.0); odd.groups[0].seen.push(9);
+        assert_eq!(Model::read(&odd.write(&db, 0..WAY), &db).unwrap().groups[0].stats.last(), Some(&0x7FFF));
+        // база без карт не стирает ту оценку, что уже есть
+        let mut a = crate::app::App::new(Default::default());
+        assert!(a.load_base(&write(2, &[("model", &main), ("maps", &maps), ("freq", F)])) && a.model.groups[WAY].count == 7);
+        assert!(a.load_base(&write(3, &[("model", &main), ("freq", F)])) && a.model.groups[WAY].count == 7);
+    }
+
+    #[test]
     fn price_correction_lives_at_the_end_of_the_model() {
         let db = Db::embedded();
         // прежний файл поправки не знает: оценка остаётся как была
         let old = Model::read(include_bytes!("../tests/model/model.bin"), &db).unwrap();
         assert!(old.groups.iter().all(|g| g.cal == (0.0, 1.0)));
         let mut new = old.clone();
-        for (i, g) in new.groups.iter_mut().enumerate() { g.cal = (-1.5, 1.0 + i as f32 / 10.0); }
-        let new = Model::read(&new.write(&db), &db).unwrap();
+        for (i, g) in new.groups.iter_mut().enumerate().take(9) { g.cal = (-1.5, 1.0 + i as f32 / 10.0); }
+        let new = Model::read(&new.write(&db, 0..9), &db).unwrap();
         assert!(new.groups[2].cal == (-1.5, 1.2) && new.groups.len() == old.groups.len() && new.groups[8].roots.len() == old.groups[8].roots.len());
         // цена поправлена ровно по прямой, а вклад модов тот же: выбор модов от поправки не зависит
         let it = crate::item::Item::parse(include_str!("../tests/items/AzmeriTablet.txt"), &db).unwrap();
@@ -132,6 +160,6 @@ mod tests {
         // испорченная поправка - испорченный файл
         let mut bad = old.clone();
         bad.groups[0].cal = (f32::NAN, 1.0);
-        assert!(Model::read(&bad.write(&db), &db).is_none());
+        assert!(Model::read(&bad.write(&db, 0..9), &db).is_none());
     }
 }

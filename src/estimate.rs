@@ -5,7 +5,7 @@ use crate::item::{Item, Rarity};
 use crate::rows::{at20, Known};
 
 /// Группа похожих предметов со своей моделью.
-pub const GROUPS: [(&str, &[&str]); 9] = [
+pub const GROUPS: [(&str, &[&str]); 10] = [
     ("martial", &["weapon.bow", "weapon.crossbow", "weapon.spear", "weapon.onemace", "weapon.twomace", "weapon.warstaff", "weapon.talisman", "weapon.twosword", "weapon.onesword", "weapon.dagger", "weapon.oneaxe", "weapon.twoaxe", "weapon.claw", "weapon.flail", "weapon.trap"]),
     ("caster", &["weapon.wand", "weapon.staff", "weapon.sceptre"]),
     ("armour", &["armour.chest", "armour.helmet", "armour.gloves", "armour.boots", "armour.towershield", "armour.shield", "armour.targe", "armour.crestshield", "armour.buckler", "armour.focus"]),
@@ -15,7 +15,16 @@ pub const GROUPS: [(&str, &[&str]); 9] = [
     ("belt", &["accessory.belt"]),
     ("jewel", &["jewel"]),
     ("tablet", &["map.tablet"]),
+    ("waystone", &["map.waystone"]),
 ];
+/// Карты появились в 1.1.12. Прежние версии ждут в файле оценки ровно столько групп, сколько было до них, поэтому в базе карты лежат отдельно.
+pub const WAY: usize = 9;
+/// Числа карты: название в окне и место среди признаков. Чем больше любое из них, тем карта не дешевле.
+pub const NUMBERS: [(&str, usize); 5] = [("Monster Effectiveness", T_CRIT), ("Monster Rarity", T_BLOCK), ("Item Rarity", T_MANA), ("Pack Size", T_ATTR), ("Waystone Drop Chance", T_USES)];
+/// Какое это число карты, если строка окна - одно из них. «Item Rarity» у карты две: ещё так называется редкость самой вещи.
+pub fn number(r: &crate::rows::Row) -> Option<usize> { if !matches!(r.q, crate::rows::Q::Num("map_filters", _)) { return None; } NUMBERS.iter().position(|n| n.0 == r.label) }
+/// Номера чисел карты среди частей цены: у модов таких номеров не бывает.
+pub const PART: u16 = 0xFFF0;
 pub const BASE: usize = 30;
 pub const REFS: usize = 7;
 /// Плотные признаки линейной части: урон, защита, суммы, число хороших модов
@@ -81,6 +90,20 @@ const T_RES: usize = 21; const T_CHAOS: usize = 22; const T_LIFE: usize = 23; co
 pub fn facts(it: &Item, db: &Db, k: &Known, skip: &[u16]) -> Facts {
     let mut f = Facts { class: it.class.unwrap_or(0), ..Facts::default() };
     let x = &mut f.x;
+    // Цену карты делают её числа и число модов, а не сами моды: по ним карты и ищут. Свои места среди признаков у карт не заняты.
+    if it.way.tier > 0 {
+        let w = &it.way;
+        let v = [w.effectiveness, w.monster_rarity, w.rarity, w.pack, w.drop];
+        for (i, v) in v.into_iter().enumerate() { if !skip.contains(&(PART + i as u16)) { x[NUMBERS[i].1] = v as f32; } }
+        x[T_Q] = w.tier as f32;
+        x[T_CORR] = it.corrupted as u8 as f32;
+        let mut ids: Vec<u16> = it.mods.iter().filter(|m| m.gen != Gen::None).map(|m| m.group).collect();
+        ids.sort_unstable(); ids.dedup();
+        x[T_SOCK] = ids.len() as f32;
+        // добыча растёт от всех чисел сразу, они перемножаются
+        x[T_SUM] = NUMBERS[..4].iter().map(|n| (1.0 + x[n.1] / 100.0).log2()).sum();
+        return f;
+    }
     let mut s = at20(it);
     let (mut crit, mut aps) = (it.crit, it.aps);
     // качество, с которым посчитаны урон и защита в at20
@@ -211,11 +234,13 @@ impl Model {
         let over = raw > g.top;
         let cal = |v: f32| g.cal.0 + g.cal.1 * v;
         let y = cal(raw.min(g.top));
-        let mut ids: Vec<u16> = it.mods.iter().filter(|m| m.gen != Gen::None).map(|m| m.group).collect();
+        // у карты цену делят между собой её числа, у вещи - моды
+        let way = gi == WAY;
+        let mut ids: Vec<u16> = if way { let w = &it.way; [w.effectiveness, w.monster_rarity, w.rarity, w.pack, w.drop].iter().zip(PART..).filter(|v| *v.0 > 0).map(|v| v.1).collect() } else { it.mods.iter().filter(|m| m.gen != Gen::None).map(|m| m.group).collect() };
         ids.dedup();
         let parts = ids.iter().map(|&m| { g.vector(&facts(it, db, k, &[m]), None, &mut v); let d = raw - g.predict(&v); (m, if d.is_finite() { d.clamp(-5.0, 5.0).exp2() } else { 1.0 }) }).collect();
         // мод, которого в снимке почти не было, может стоить сколько угодно: честно раздвигаем верхнюю границу
-        let few = it.mods.iter().filter(|m| m.gen != Gen::None && !crate::rows::junk(&m.text)).filter(|m| m.hits.first().map_or(true, |h| g.stats.iter().position(|s| *s == h.stat).map_or(true, |i| g.seen[i] < 5))).count();
+        let few = it.mods.iter().filter(|m| !way && m.gen != Gen::None && !crate::rows::junk(&m.text)).filter(|m| m.hits.first().map_or(true, |h| g.stats.iter().position(|s| *s == h.stat).map_or(true, |i| g.seen[i] < 5))).count();
         let e = g.err[band(y)].max(0.4);
         let up = e + few.min(2) as f32 * 0.5;
         let conf = if over || few > 0 || e > 2.0 { 0 } else if e > 1.2 { 1 } else { 2 };
@@ -233,13 +258,15 @@ impl Model {
         if d.is_finite() { d.clamp(-6.6, 6.6).exp2() } else { 1.0 }
     }
 
-    pub fn write(&self, db: &Db) -> Vec<u8> {
+    /// `part` - какие группы писать: в общей базе карты лежат отдельно от остальных.
+    pub fn write(&self, db: &Db, part: std::ops::Range<usize>) -> Vec<u8> {
+        let groups = &self.groups[part];
         let mut o = Vec::new();
         let f = |o: &mut Vec<u8>, v: f32| o.extend(v.to_le_bytes());
         let n = |o: &mut Vec<u8>, v: usize| o.extend((v as u32).to_le_bytes());
         n(&mut o, self.day as usize);
-        n(&mut o, self.groups.len());
-        for g in &self.groups {
+        n(&mut o, groups.len());
+        for g in groups {
             n(&mut o, g.count as usize); f(&mut o, g.lin0); f(&mut o, g.bias);
             for e in g.dense { f(&mut o, e); }
             for e in g.err { f(&mut o, e); }
@@ -251,7 +278,8 @@ impl Model {
             n(&mut o, g.stats.len());
             for ((s, w), c) in g.stats.iter().zip(&g.lin).zip(&g.seen) {
                 // храним имя, а не номер строки: база модов может обновиться отдельно от модели
-                let id = db.stats[(s & 0x7FFF) as usize].id.as_bytes();
+                // мод мог исчезнуть из игры после обучения: пустое имя при чтении снова станет «незнакомым»
+                let id = db.stats.get((s & 0x7FFF) as usize).map_or(&b""[..], |s| s.id.as_bytes());
                 o.push((s >> 15) as u8); o.push(id.len() as u8); o.extend(id); f(&mut o, *w); o.extend(c.to_le_bytes());
             }
             n(&mut o, g.nodes.len());
@@ -261,7 +289,7 @@ impl Model {
         }
         // в конце, после всех групп: версии до 1.1.7 читают файл до этого места и поправку просто не замечают
         o.extend(CAL);
-        for g in &self.groups { f(&mut o, g.cal.0); f(&mut o, g.cal.1); }
+        for g in groups { f(&mut o, g.cal.0); f(&mut o, g.cal.1); }
         let mut z = (o.len() as u32).to_le_bytes().to_vec();
         z.extend(miniz_oxide::deflate::compress_to_vec(&o, 9));
         z
@@ -307,6 +335,8 @@ impl Model {
         if take(4) == Some(CAL) {
             for g in m.groups.iter_mut() { let c = (f!(), f!()); if !(c.0.abs() < 20.0 && (0.3..=3.0).contains(&c.1)) { return None; } g.cal = c; }
         }
+        // в прежних файлах карт нет
+        while m.groups.len() < GROUPS.len() { m.groups.push(Group::default()); }
         Some(m)
     }
 }

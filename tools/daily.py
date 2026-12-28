@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Каждые полчаса: забирает новое из общей базы, собирает таблицу найденных цен и рассылает её людям без выпуска новой версии программы.
-Сама оценка переучивается раз в шесть часов: чаще примерные цены прыгали бы без пользы.
+Сама оценка переучивается раз в три часа: чаще примерные цены прыгали бы без пользы.
 
   daily.py        всё по порядку
   daily.py dry    то же, но ничего не публиковать
@@ -20,7 +20,7 @@ CONF = os.path.expanduser('~/.config/pricecheck')
 GOOD = os.path.join(SNAP, 'good')          # оценка, которая сейчас у людей: model.bin, freq.bin
 LAST = os.path.join(SNAP, 'metrics.json')  # её ошибки на настоящих поисках
 SAME = os.path.join(SNAP, 'base.same')     # отпечаток того, что разослали в прошлый раз
-TRAIN = 6 * 3600
+TRAIN = 3 * 3600
 # За этими ценами сборщик следит всегда: зачарования Headhunter. 27.12.2026 с баффом алтаря пояс стоил от 360 див, с остальными от 280, без них от 269.
 WATCH = [('accessory.belt', '{"query":{"status":{"option":"securable"},"name":"Headhunter","type":"Heavy Belt","stats":[{"type":"and","filters":[{"id":"enchant.stat_%s"}]}]},"sort":{"price":"asc"}}' % i)
          for i in (1263439668, 507999380, 4029996157, 1030618737, 3139889462)]
@@ -88,7 +88,7 @@ def learn(dry):
     if worse and have and (age < 3 * 86400 or not real):
         say('новая оценка хуже:', ', '.join(sorted(set(worse))), '- остаётся прежняя')
         if not dry:
-            # следующая попытка - через те же шесть часов, и требования чуть мягче: удачная случайность не должна закрыть дорогу навсегда
+            # следующая попытка - через те же три часа, и требования чуть мягче: удачная случайность не должна закрыть дорогу навсегда
             os.utime(os.path.join(GOOD, 'model.bin'))
             with open(LAST, 'w') as f: json.dump({k: [v[0], v[1] * (1.05 if k in worse else 1), v[2]] for k, v in old.items()}, f)
         return GOOD
@@ -184,7 +184,10 @@ def more():
     for f in glob.glob(os.path.join(SNAP, 'floor', '*.jsonl*')):
         c = os.path.basename(f).split('.jsonl')[0]
         if c in have: have[c] += sum(1 for _ in snapshot.lines(f))
-    share = {c: 1 / (30 + have[c]) * (2 if c in ('jewel', 'accessory.ring', 'accessory.amulet', 'accessory.belt') else 1) for c in have}
+    # что люди проверяют чаще, о том и спрашиваем больше
+    used = collections.Counter(x['cat'] for x in snapshot.shared(os.path.join(SNAP, 'shared.jsonl')) if x['cat'] in have and time.time() - x['time'] < 5 * 86400)
+    often = max(used.values(), default=1)
+    share = {c: 1 / (30 + have[c]) * (2 if c in ('jewel', 'accessory.ring', 'accessory.amulet', 'accessory.belt') else 1) * (1 + 3 * used[c] / often) for c in have}
     total = sum(share.values())
     want = {}
     for x in snapshot.shared(os.path.join(SNAP, 'shared.jsonl')):

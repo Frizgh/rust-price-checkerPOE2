@@ -225,8 +225,8 @@ fn fit(rows: &[&Row], c: &Cfg, min_seen: usize, seed: u64, pri: &dyn Fn(u16) -> 
 }
 
 /// Прямая «найдено = a + b * оценка» по настоящим поискам, устойчивая к выбросам. Пока поисков мало, держится исходного мнения `from`:
-/// оно весит как `hold` поисков.
-fn line(v: &[(f32, f32)], from: (f32, f32), hold: f32) -> (f32, f32) {
+/// оно весит как `hold` поисков. Без `bend` прямая только сдвигается: на сотне-другой разных вещей наклон выходит случайным.
+fn line(v: &[(f32, f32)], from: (f32, f32), hold: f32, bend: bool) -> (f32, f32) {
     if v.is_empty() { return from; }
     let m = v.iter().map(|p| p.0).sum::<f32>() / v.len() as f32;
     let (c0, b0) = (from.0 + from.1 * m, from.1);
@@ -235,7 +235,7 @@ fn line(v: &[(f32, f32)], from: (f32, f32), hold: f32) -> (f32, f32) {
         let w: Vec<f32> = v.iter().map(|p| 1.0 / (1.0 + ((p.1 - c - b * (p.0 - m)) / 1.5).powi(2)).sqrt()).collect();
         let s: f32 = w.iter().sum();
         c = (hold * c0 + v.iter().zip(&w).map(|(p, w)| w * (p.1 - b * (p.0 - m))).sum::<f32>()) / (hold + s);
-        b = ((hold * 4.0 * b0 + v.iter().zip(&w).map(|(p, w)| w * (p.0 - m) * (p.1 - c)).sum::<f32>()) / (hold * 4.0 + v.iter().zip(&w).map(|(p, w)| w * (p.0 - m).powi(2)).sum::<f32>())).clamp(0.6, 2.0);
+        if bend { b = ((hold * 4.0 * b0 + v.iter().zip(&w).map(|(p, w)| w * (p.0 - m) * (p.1 - c)).sum::<f32>()) / (hold * 4.0 + v.iter().zip(&w).map(|(p, w)| w * (p.0 - m).powi(2)).sum::<f32>())).clamp(0.6, 2.0); }
     }
     // программа не примет поправку, которая меняет цену в тысячи раз
     ((c - b * m).clamp(-8.0, 8.0), b)
@@ -245,15 +245,17 @@ fn line(v: &[(f32, f32)], from: (f32, f32), hold: f32) -> (f32, f32) {
 const HOLD: f32 = 3.0;
 
 /// Поправка цены к настоящим поискам. У вещей ошибка общая - продавцы просят больше, чем находится в поиске, поэтому начальное мнение для вида
-/// вещей берём по всем вещам сразу. Таблички искали сами по себе, у них своя прямая.
+/// вещей берём по всем вещам сразу. Таблички искали сами по себе, у них своя прямая. Карту без поправки оценка угадывает точнее: в вопросах о картах
+/// названы одно-два числа, а у настоящей карты есть все, и учится она в основном на самых дешёвых лотах - их цена и есть цена поиска.
 fn calibrate(m: &mut Model, real: &[Vec<(f32, f32)>]) {
-    let tab = GROUPS.iter().position(|g| g.0 == "tablet").unwrap();
+    let apart = |g: usize| matches!(GROUPS[g].0, "tablet" | "waystone");
     // без поиска номер `skip` из группы `gi`: так проверяем поправку на том, чего она не видела
     let fit = |gi: usize, skip: Option<usize>| {
         let own: Vec<(f32, f32)> = real[gi].iter().enumerate().filter(|x| Some(x.0) != skip).map(|x| *x.1).collect();
-        if gi == tab { return line(&own, (0.0, 1.0), 6.0); }
-        let all: Vec<(f32, f32)> = real.iter().enumerate().filter(|x| x.0 != tab).flat_map(|(i, v)| v.iter().enumerate().filter(move |x| i != gi || Some(x.0) != skip).map(|x| *x.1)).collect();
-        line(&own, line(&all, (0.0, 1.0), 2.0), HOLD)
+        if GROUPS[gi].0 == "waystone" { return (0.0, 1.0); }
+        if apart(gi) { return line(&own, (0.0, 1.0), 6.0, true); }
+        let all: Vec<(f32, f32)> = real.iter().enumerate().filter(|x| !apart(x.0)).flat_map(|(i, v)| v.iter().enumerate().filter(move |x| i != gi || Some(x.0) != skip).map(|x| *x.1)).collect();
+        line(&own, line(&all, (0.0, 1.0), 2.0, false), HOLD, false)
     };
     let mid = |mut v: Vec<f32>, q: usize| { v.sort_by(f32::total_cmp); if v.is_empty() { 0.0 } else { v[(v.len() * q / 10).min(v.len() - 1)] } };
     let (mut gear, mut few): (Vec<(f32, f32)>, Vec<usize>) = (Vec::new(), Vec::new());
@@ -263,12 +265,14 @@ fn calibrate(m: &mut Model, real: &[Vec<(f32, f32)>]) {
         g.cal = fit(gi, None);
         let e: Vec<(f32, f32)> = real[gi].iter().enumerate().map(|(i, p)| { let c = fit(gi, Some(i)); let y = c.0 + c.1 * p.0; (y, y - p.1) }).collect();
         let n = e.len();
-        if gi != tab { gear.extend(e.iter().zip(&real[gi]).map(|(x, p)| (x.1, p.0 - p.1))); }
+        if !apart(gi) { gear.extend(e.iter().zip(&real[gi]).map(|(x, p)| (x.1, p.0 - p.1))); }
         // разброс цены «от - до» - тоже по поискам: он относится уже к поправленной цене
         if n >= 8 {
             let whole = mid(e.iter().map(|x| x.1.abs()).collect(), 7);
             for b in 0..6 { let v: Vec<f32> = e.iter().filter(|x| band(x.0) == b).map(|x| x.1.abs()).collect(); let k = v.len() as f32; g.err[b] = (mid(v, 7) * k + whole * 6.0) / (k + 6.0); }
         } else { few.push(gi); }
+        // Вопросы о картах проще самих карт. На 31 карте игроков, которых оценка не видела (28.12.2026), семь из десяти уложились в ×2.4 - так и показываем
+        if GROUPS[gi].0 == "waystone" { for e in g.err.iter_mut() { *e = e.max(1.25); } few.retain(|x| *x != gi); }
         let was: Vec<f32> = real[gi].iter().map(|p| p.0 - p.1).collect();
         println!("{:8} поправка цены: {:+.2} и ×{:.2} к силе{}", GROUPS[gi].0, g.cal.0, g.cal.1, if n > 0 { format!(", по поискам было ×{:.2} (сдвиг ×{:.2})", mid(was.iter().map(|v| v.abs()).collect(), 5).exp2(), mid(was, 5).exp2()) } else { String::new() });
         if n >= 5 { println!("{:8} по {n} настоящим поискам: ошибка ×{:.2}, сдвиг ×{:.2}, в пределах ×2 {:.0}%", GROUPS[gi].0, mid(e.iter().map(|x| x.1.abs()).collect(), 5).exp2(), mid(e.iter().map(|x| x.1).collect(), 5).exp2(), e.iter().filter(|x| x.1.abs() <= 1.0).count() as f32 / n as f32 * 100.0); }
@@ -277,7 +281,7 @@ fn calibrate(m: &mut Model, real: &[Vec<(f32, f32)>]) {
     let whole = if gear.len() >= 8 { mid(gear.iter().map(|x| x.0.abs()).collect(), 7) } else { 2.0 };
     for gi in few { m.groups[gi].err = [whole; 6]; }
     let mid2 = |f: &dyn Fn(&(f32, f32)) -> f32| mid(gear.iter().map(f).collect(), 5).exp2();
-    println!("вещи без табличек, поисков {}: ошибка была ×{:.2} (сдвиг ×{:.2}), с поправкой ×{:.2} (сдвиг ×{:.2})", gear.len(), mid2(&|x| x.1.abs()), mid2(&|x| x.1), mid2(&|x| x.0.abs()), mid2(&|x| x.0));
+    println!("вещи без табличек и карт, поисков {}: ошибка была ×{:.2} (сдвиг ×{:.2}), с поправкой ×{:.2} (сдвиг ×{:.2})", gear.len(), mid2(&|x| x.1.abs()), mid2(&|x| x.1), mid2(&|x| x.0.abs()), mid2(&|x| x.0));
 }
 
 pub fn run(src: &str, out: &str) {
@@ -300,7 +304,8 @@ pub fn run(src: &str, out: &str) {
         n += 1;
         // одного продавца целиком кладём либо в обучение, либо в проверку
         let fold = (f.get(3).map_or(0, |a| a.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))) % 10) as u8;
-        // вес: 5 - вещь с найденной рыночной ценой, 1.5 - дешёвые лоты из того же поиска, без пометки - случайный лот
+        // Вес: 5 - вещь с найденной рыночной ценой, 1.5 - дешёвые лоты из того же поиска, без пометки - случайный лот. Больший вес поискам пробовали
+        // 28.12.2026 (10, 1 и 0.3): на 223 поисках ошибка та же, а колчаны и амулеты стали не лучше угадывания.
         let w = f.get(4).and_then(|w| w.parse().ok()).unwrap_or(1.0);
         groups[g].push(Row { f: facts(&it, &db, &k, &[]), y: div.log2(), w, fold });
     }
@@ -369,7 +374,7 @@ pub fn run(src: &str, out: &str) {
     calibrate(&mut m, &real);
     println!("ошибка {:.4}", mae / tot);
     println!("итого: в пределах ×2 {:.0}%, ×4 {:.0}%", ok2 / tot * 100.0, ok4 / tot * 100.0);
-    let b = m.write(&db);
+    let b = m.write(&db, 0..GROUPS.len());
     assert!(Model::read(&b, &db).is_some(), "записанная модель не читается");
     std::fs::write(out, &b).unwrap();
     println!("записано {} байт", b.len());
